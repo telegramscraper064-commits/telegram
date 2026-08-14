@@ -35,7 +35,7 @@ ai_client = genai.Client(api_key=GEMINI_API_KEY)
 SPAM_REGEX = re.compile(r'crypto|casino|invest|bitcoin|fx|binance|betting|earn', re.IGNORECASE)
 
 # Database Setup
-MONGO_URI = os.getenv('MONGO_URI', 'YOUR_MONGO_URI_HERE')
+MONGO_URI = os.getenv('MONGO_URI', '***REMOVED***')
 mongo_client = AsyncIOMotorClient(MONGO_URI)
 db = mongo_client['telegram_scraper_safe']
 
