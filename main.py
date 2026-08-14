@@ -6,7 +6,7 @@ import re
 import socks
 from datetime import datetime, timedelta
 import pytz
-import google.generativeai as genai
+from google import genai
 from fastapi import FastAPI
 from motor.motor_asyncio import AsyncIOMotorClient
 from telethon import TelegramClient, events, errors, functions
@@ -17,7 +17,7 @@ from telethon.tl.types import User, MessageActionChatAddUser, MessageActionChatJ
 logging.basicConfig(format='%(asctime)s - [%(levelname)s] - %(message)s', level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Keys Provided by Admin
+# Credentials & Core Constants
 BOT_TOKEN = "***REMOVED***"
 GEMINI_API_KEY = "AQ.Ab8RN6LU2kQij3-Q64wr6xlumvZK_5VcM_Mx695A5maMGjTZkA"
 API_ID = 33239973
@@ -25,24 +25,24 @@ API_HASH = "***REMOVED***"
 
 TARGET_GROUP = "agriquizworld"
 ADMIN_USERNAME = "agrikrishna"
+SOURCE_CHANNELS = ["Dream_Agri", "AGLAERT", "afo2023interview", "Gen_Agriculture", "IBPSSO25"]
 COOLDOWN_HOURS = 36
 IST = pytz.timezone('Asia/Kolkata')
 
-# AI Setup
-genai.configure(api_key=GEMINI_API_KEY)
-ai_model = genai.GenerativeModel('gemini-pro')
+# AI Client Setup (Python 3.14 Compatible)
+ai_client = genai.Client(api_key=GEMINI_API_KEY)
 
 SPAM_REGEX = re.compile(r'crypto|casino|invest|bitcoin|fx|binance|betting|earn', re.IGNORECASE)
 
-# Database
-MONGO_URI = os.getenv('MONGO_URI', 'YOUR_MONGO_URI_HERE') # Make sure to set this on Render
+# Database Setup
+MONGO_URI = os.getenv('MONGO_URI', 'YOUR_MONGO_URI_HERE')
 mongo_client = AsyncIOMotorClient(MONGO_URI)
 db = mongo_client['telegram_scraper_safe']
 
 accounts_pool = db['accounts_pool']
 scraped_queue = db['scraped_queue']
 master_blacklist = db['global_added']
-system_config = db['system_config']  # AI will tweak this
+system_config = db['system_config']
 
 is_engine_running = False
 admin_cache = {}
@@ -50,9 +50,47 @@ admin_cache = {}
 # Initialize Admin Bot Client
 admin_bot = TelegramClient('admin_bot_session', API_ID, API_HASH)
 
-# --- 🧠 2. AI AUTO-HEALING & UTILITIES ---
+# --- 🔄 2. SEED ACCOUNTS POOL (Auto-Initialization) ---
+async def seed_accounts_if_empty():
+    count = await accounts_pool.count_documents({})
+    if count == 0:
+        initial_accounts = [
+            {
+                "account_id": "8787291649",
+                "session_string": "***REMOVED***",
+                "proxy": "31.59.20.176:6754:obekiuxk:c2itxr9847ac",
+                "status": "ready", "cooldown_until": 0
+            },
+            {
+                "account_id": "7985169157",
+                "session_string": "***REMOVED***",
+                "proxy": "45.38.107.97:6014:obekiuxk:c2itxr9847ac",
+                "status": "ready", "cooldown_until": 0
+            },
+            {
+                "account_id": "9569579629_didi",
+                "session_string": "***REMOVED***",
+                "proxy": "198.105.121.200:6462:obekiuxk:c2itxr9847ac",
+                "status": "ready", "cooldown_until": 0
+            },
+            {
+                "account_id": "9303815860_sudha",
+                "session_string": "***REMOVED***",
+                "proxy": "64.137.96.74:6641:obekiuxk:c2itxr9847ac",
+                "status": "ready", "cooldown_until": 0
+            },
+            {
+                "account_id": "Account_5",
+                "session_string": "***REMOVED***",
+                "proxy": "142.111.67.146:5611:obekiuxk:c2itxr9847ac",
+                "status": "ready", "cooldown_until": 0
+            }
+        ]
+        await accounts_pool.insert_many(initial_accounts)
+        logger.info("✅ Successfully seeded 5 accounts into MongoDB pool.")
+
+# --- 🧠 3. AI SELF-HEALING & CONFIG UTILITIES ---
 async def get_system_config():
-    """Gets dynamic limits (AI can change these)"""
     config = await system_config.find_one({"_id": "core_limits"})
     if not config:
         config = {"_id": "core_limits", "max_adds": 35, "min_delay": 8, "max_delay": 16, "is_paused": False}
@@ -60,19 +98,15 @@ async def get_system_config():
     return config
 
 async def ai_auto_heal(error_message, account_id):
-    """Sends error to Gemini AI and adjusts DB parameters to prevent bans"""
     try:
         prompt = f"A Telegram automation script got this error on account {account_id}: '{error_message}'. " \
-                 f"If it's a flood/spam error, should I decrease max_adds or increase delay? Reply strictly with max_adds, min_delay, max_delay numbers like: '25,12,20'"
-        response = ai_model.generate_content(prompt)
-        # Parse AI response (Basic parsing)
+                 f"If it's a flood/spam error, give safer limits. Reply strictly with three numbers separated by commas for max_adds,min_delay,max_delay e.g., '25,12,20'"
+        response = ai_client.models.generate_content(model='gemini-1.5-flash', contents=prompt)
         nums = re.findall(r'\d+', response.text)
         if len(nums) >= 3:
-            new_max = int(nums[0])
-            new_min = int(nums[1])
-            new_max_d = int(nums[2])
+            new_max, new_min, new_max_d = int(nums[0]), int(nums[1]), int(nums[2])
             await system_config.update_one({"_id": "core_limits"}, {"$set": {"max_adds": new_max, "min_delay": new_min, "max_delay": new_max_d}})
-            return f"🤖 AI Self-Healing Triggered: Limits adjusted to {new_max} adds, {new_min}-{new_max_d}s delay."
+            return f"🤖 AI Self-Healing Triggered: Limits updated to {new_max} adds, {new_min}-{new_max_d}s delay."
     except Exception as e:
         logger.error(f"AI Healing failed: {e}")
     return None
@@ -88,12 +122,11 @@ def parse_proxy(proxy_str):
 async def is_blacklisted(user_id: int):
     return await master_blacklist.find_one({"user_id": user_id}) is not None
 
-# --- 🤖 3. CONVERSATIONAL ADMIN BOT (Command Center) ---
+# --- 🤖 4. CONVERSATIONAL ADMIN BOT ---
 @admin_bot.on(events.NewMessage(incoming=True))
 async def admin_chat_handler(event):
     sender = await event.get_sender()
-    # Security: Only answer if it's the admin
-    if sender.username != ADMIN_USERNAME:
+    if not sender or sender.username != ADMIN_USERNAME:
         return
         
     text = event.raw_text.lower()
@@ -105,29 +138,31 @@ async def admin_chat_handler(event):
         total_added = await master_blacklist.count_documents({})
         config = await get_system_config()
         
-        reply = (f"📊 **System Status** 📊\n\n"
+        reply = (f"📊 **System Status Report** 📊\n\n"
                  f"✅ Total DB Students: {total_added}\n"
                  f"📥 Pending Queue: {queue}\n"
                  f"🟢 Ready IDs: {ready} | 🔴 Cooling IDs: {cooling}\n"
-                 f"⚙️ Current AI Limits: {config['max_adds']} max adds, {config['min_delay']}-{config['max_delay']}s delay.")
+                 f"⚙️ Active Limits: {config['max_adds']} max adds, {config['min_delay']}-{config['max_delay']}s delay.")
         await event.reply(reply)
 
     elif "pause" in text:
         await system_config.update_one({"_id": "core_limits"}, {"$set": {"is_paused": True}})
-        await event.reply("🛑 System is now PAUSED.")
+        await event.reply("🛑 System has been PAUSED.")
         
     elif "resume" in text or "start" in text:
         await system_config.update_one({"_id": "core_limits"}, {"$set": {"is_paused": False}})
-        await event.reply("▶️ System RESUMED and working normally.")
+        await event.reply("▶️ System RESUMED successfully.")
         
     else:
-        # Chat naturally using Gemini AI for anything else
-        response = ai_model.generate_content(f"You are the AI manager of a Telegram scraper bot. The admin asked: {text}. Reply politely and briefly.")
+        response = ai_client.models.generate_content(
+            model='gemini-1.5-flash', 
+            contents=f"You are an AI manager of a Telegram automation system. The admin asked: {text}. Reply politely and concisely."
+        )
         await event.reply(f"🤖 {response.text}")
 
-# --- 🌾 4. THE HARVESTER ENGINE (Cooling IDs) ---
+# --- 🌾 5. THE HARVESTER ENGINE (Cooling/Idle IDs) ---
 async def harvester_task():
-    logger.info("🌾 Harvester Started...")
+    logger.info("🌾 Harvester Engine Started...")
     while is_engine_running:
         config = await get_system_config()
         if config.get("is_paused"):
@@ -144,10 +179,7 @@ async def harvester_task():
         
         try:
             await client.connect()
-            # Hardcoded source channels (can be dynamic via DB)
-            sources = ["Dream_Agri", "AGLAERT", "afo2023interview", "Gen_Agriculture", "IBPSSO25"]
-            
-            for channel in sources:
+            for channel in SOURCE_CHANNELS:
                 try:
                     admins = await client.get_participants(channel, filter=ChannelParticipantsAdmins)
                     admin_ids = [a.id for a in admins]
@@ -156,13 +188,12 @@ async def harvester_task():
                 
                 async for message in client.iter_messages(channel, limit=200):
                     users_to_check = []
-                    # Joiners
                     if isinstance(message.action, (MessageActionChatAddUser, MessageActionChatJoined)):
                         users_to_check.extend(message.action.users if hasattr(message.action, 'users') else [message.sender])
-                    # Chatters
                     elif message.sender:
                         users_to_check.append(message.sender)
-                    # Poll Voters
+                    
+                    # Poll Voters (View Votes extraction)
                     if message.poll and message.poll.public_voters:
                         try:
                             poll_votes = await client(functions.messages.GetPollVotesRequest(peer=channel, id=message.id, option=b'', limit=100))
@@ -190,9 +221,9 @@ async def harvester_task():
             if client.is_connected(): await client.disconnect()
         await asyncio.sleep(300)
 
-# --- 💉 5. THE INJECTOR ENGINE (Ready IDs) ---
+# --- 💉 6. THE INJECTOR ENGINE (Ready IDs) ---
 async def injector_task():
-    logger.info("💉 Injector Started...")
+    logger.info("💉 Injector Engine Started...")
     while is_engine_running:
         config = await get_system_config()
         if not is_working_hour() or config.get("is_paused"):
@@ -248,33 +279,41 @@ async def injector_task():
             cooldown_time = (datetime.now(pytz.utc) + timedelta(hours=COOLDOWN_HOURS)).timestamp()
             await accounts_pool.update_one({"_id": account['_id']}, {"$set": {"status": "cooling", "cooldown_until": cooldown_time}})
             
-            # AI Auto-Heal Trigger
             ai_msg = await ai_auto_heal(str(e), acc_id)
             if ai_msg:
-                await admin_bot.send_message(ADMIN_USERNAME, ai_msg)
+                try:
+                    await admin_bot.send_message(ADMIN_USERNAME, ai_msg)
+                except: pass
             
         except Exception as e:
             if "banned" in str(e).lower() or "deactivated" in str(e).lower():
-                await admin_bot.send_message(ADMIN_USERNAME, f"🚨 ID {acc_id} is BANNED!")
+                try:
+                    await admin_bot.send_message(ADMIN_USERNAME, f"🚨 ID {acc_id} is permanently BANNED!")
+                except: pass
                 await accounts_pool.update_one({"_id": account['_id']}, {"$set": {"status": "banned"}})
         finally:
             if client.is_connected(): await client.disconnect()
 
-# --- 🚀 6. FASTAPI (Keep-Alive) & STARTUP ---
-app = FastAPI()
+# --- 🚀 7. FASTAPI & LIFECYCLE ---
+app = FastAPI(title="Agri Mastermind AI Engine")
 
 @app.on_event("startup")
 async def startup_event():
     global is_engine_running
     is_engine_running = True
     
-    # Start the Admin Chat Bot
-    await admin_bot.start(bot_token=BOT_TOKEN)
-    logger.info("✅ Telegram Admin Bot Connected!")
+    await seed_accounts_if_empty()
+    
+    try:
+        await admin_bot.start(bot_token=BOT_TOKEN)
+        logger.info("✅ Telegram Admin Command Bot Connected!")
+    except Exception as e:
+        logger.error(f"Admin bot start failed: {e}")
     
     asyncio.create_task(harvester_task())
     asyncio.create_task(injector_task())
-    
+    logger.info("✅ All Subsystems and Background Engines Deployed.")
+
 @app.get("/")
 async def root():
-    return {"status": "AI Mastermind Engine Running with Chat Control"}
+    return {"status": "AI Mastermind Engine is Online and Fully Autonomous"}
