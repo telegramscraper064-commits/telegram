@@ -1,8 +1,7 @@
 name: Render Auto-Switcher
 
 on:
-  schedule:
-    - cron: '*/10 * * * *'      # har 10 min (GitHub cron kabhi-kabhi 5-15 min late chalta hai, normal hai)
+  # schedule hata diya (private repo minutes) — ab ops.yml hourly chalata hai; ye sirf manual ke liye
   workflow_dispatch:            # Actions tab se manual run
 
 # Ek time pe sirf ek run — do runs overlap ho ke double action na le lein

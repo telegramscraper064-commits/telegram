@@ -1,0 +1,59 @@
+name: Ops (keep-alive + switcher + agents)
+
+# PRIVATE repo = 2000 Actions-min/month. Har job min 1 min bill hota hai, isliye teeno kaam EK job me, HAR GHANTE:
+#   ~720 runs/month × ~1 min = ~720 min (budget ka ~36%). Pehle 3 alag workflows (~20,000 min/month) private me nahi chal sakte the.
+# Render ko jagaye rakhne ka asli kaam engine ka self_ping_loop karta hai (SELF_PING_URL, har 4 min); ye hourly ping backup hai.
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ops
+  cancel-in-progress: false
+
+permissions:
+  issues: write
+  contents: read
+
+jobs:
+  ops:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      RENDER_API_KEY_1: ${{ secrets.RENDER_API_KEY_1 }}
+      SERVICE_ID_1:     ${{ secrets.SERVICE_ID_1 }}
+      SERVICE_URL_1:    ${{ secrets.SERVICE_URL_1 }}
+      RENDER_API_KEY_2: ${{ secrets.RENDER_API_KEY_2 }}
+      SERVICE_ID_2:     ${{ secrets.SERVICE_ID_2 }}
+      SERVICE_URL_2:    ${{ secrets.SERVICE_URL_2 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q requests "pymongo[srv]" telethon
+
+      - name: 1) Keep-alive ping (active Render only)
+        continue-on-error: true
+        run: python keep_alive.py
+
+      - name: 2) Render switcher (exactly-one-running)
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID:   ${{ secrets.TELEGRAM_CHAT_ID }}
+          SWITCH_ON_HTTP_FAIL: 'false'
+          PREFERRED: '1'
+        run: python render_switcher.py
+
+      - name: 3) AI agents supervisor
+        env:
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          WATCHER_SESSION: ${{ secrets.WATCHER_SESSION }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPORT_TO: me
+          ENGINE_BOT: krishnascrapper_bot
+        run: python agents.py

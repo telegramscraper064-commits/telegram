@@ -1,8 +1,7 @@
 name: Keep-Alive (active Render only)
 
 on:
-  schedule:
-    - cron: '*/3 * * * *'     # har 3 min (GitHub cron late chalta hai; Render 15 min pe sota hai)
+  # schedule hata diya (private repo minutes) — ab ops.yml hourly chalata hai; ye sirf manual ke liye
   workflow_dispatch:
 
 concurrency:

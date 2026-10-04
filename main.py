@@ -80,7 +80,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.8.0-self-regulating"
+VERSION = "5.8.1-self-regulating"
 
 
 class Config:

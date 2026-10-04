@@ -3,8 +3,7 @@ name: AI Agents Supervisor
 # Har 30 min: WATCHER → ANALYST → CODER → MANAGER → UPDATER → REPORTER (MASTER coordinates)
 # Report Telegram pe (Krishna ke Saved Messages) + engine bot se `status` forward.
 on:
-  schedule:
-    - cron: "7,37 * * * *"
+  # schedule hata diya (private repo minutes) — ab ops.yml hourly chalata hai; ye sirf manual ke liye
   workflow_dispatch:
 
 concurrency:
