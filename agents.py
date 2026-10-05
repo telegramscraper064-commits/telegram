@@ -30,7 +30,7 @@ import traceback
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-AGENTS_VERSION = "1.5.2"
+AGENTS_VERSION = "1.5.3"
 IST = timezone(timedelta(hours=5, minutes=30))
 NOW = time.time()
 
@@ -203,6 +203,7 @@ class Analyst:
     name = "ANALYST"
 
     def __init__(self, db=None):
+        self.db = db
         self.db_state = db.agent_state if db is not None else None
 
     def run(self, b: Board):
@@ -296,8 +297,10 @@ class Analyst:
         newly_limited = sorted({e.get("acc") for e in self.recent_state_events if e.get("to") in ("limited", "flagged")
                                 and e.get("frm") in ("active", "probation", "resting") and (e.get("t") or 0) > since_fast})
         o["newly_limited_24h"] = newly_limited
-        floods_window = o["floods_24h"] if since_fast <= NOW - 86400 else self.db.events.count_documents(
-            {"t": {"$gt": since_fast}, "kind": {"$in": ["flood", "limit"]}, "verdict": {"$ne": "ok"}})
+        floods_window = o["floods_24h"]
+        if since_fast > NOW - 86400 and getattr(self, "db", None) is not None:
+            floods_window = self.db.events.count_documents(
+                {"t": {"$gt": since_fast}, "kind": {"$in": ["flood", "limit"]}, "verdict": {"$ne": "ok"}})
         if floods_window >= 3:
             add("floods", "WARN", f"{floods_window} flood/limit events (window since FAST/24h)", "", "pace safe", auto="pace_safe")
         trouble = []
