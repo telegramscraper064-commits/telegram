@@ -30,7 +30,7 @@ import traceback
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-AGENTS_VERSION = "1.5.1"
+AGENTS_VERSION = "1.5.2"
 IST = timezone(timedelta(hours=5, minutes=30))
 NOW = time.time()
 
@@ -285,20 +285,26 @@ class Analyst:
             if not recent_add and (hb.get("injector_at") or 0) > NOW - 7200:
                 # injector alive, capacity available, active hours, but no adds in 30 min — allowed (idle turns/gaps) unless persists
                 add("no_adds_30m", "INFO", "30 min me koi add nahi (cap/accounts available)", f"adds24h={o['adds_24h']} addable={len(addable)}", "agar 3 run tak rahe → CRIT", auto=None)
-        if o["floods_24h"] >= 3:
-            add("floods", "WARN", f"{o['floods_24h']} flood/limit events 24h me", "", "pace safe", auto="pace_safe")
         # ---- PACE GOVERNOR: fast → safe on trouble; safe → fast after quiet period ----
         pace = cfg["pace"]
-        # "newly limited" = state-change EVENT in last 24h where an account went active/probation → limited/flagged
+        gov0 = (self.db_state.find_one({"_id": "pace_governor"}) if getattr(self, "db_state", None) is not None else None) or {}
+        # Sirf FAST hone ke BAAD ke trouble ko gino (1.5.2): pehle governor purane (pre-FAST) limits dekh ke
+        # turant wapas SAFE kar deta tha — user ne jaan-boojh ke un limits ke saath FAST chuna tha.
+        since_fast = max(NOW - 86400, gov0.get("upgraded_at", 0) or 0) if pace == "fast" else NOW - 86400
+        # "newly limited" = state-change EVENT where an account went active/probation → limited/flagged
         # (state_since alone is misleading: rechecks/migration refresh it for OLD limits)
         newly_limited = sorted({e.get("acc") for e in self.recent_state_events if e.get("to") in ("limited", "flagged")
-                                and e.get("frm") in ("active", "probation", "resting")})
+                                and e.get("frm") in ("active", "probation", "resting") and (e.get("t") or 0) > since_fast})
         o["newly_limited_24h"] = newly_limited
+        floods_window = o["floods_24h"] if since_fast <= NOW - 86400 else self.db.events.count_documents(
+            {"t": {"$gt": since_fast}, "kind": {"$in": ["flood", "limit"]}, "verdict": {"$ne": "ok"}})
+        if floods_window >= 3:
+            add("floods", "WARN", f"{floods_window} flood/limit events (window since FAST/24h)", "", "pace safe", auto="pace_safe")
         trouble = []
         if len(newly_limited) >= 2:
-            trouble.append(f"{len(newly_limited)} accounts limited/flagged in 24h: {newly_limited}")
-        if o["floods_24h"] >= 2:
-            trouble.append(f"{o['floods_24h']} floods 24h")
+            trouble.append(f"{len(newly_limited)} accounts limited/flagged since FAST: {newly_limited}")
+        if floods_window >= 2:
+            trouble.append(f"{floods_window} floods since FAST")
         if cfg["breaker_until"] > NOW:
             trouble.append("breaker open")
         if o["errors_24h"] >= 20:
@@ -407,8 +413,9 @@ class Coder:
     def fix_pace_safe(self, p, b):
         cfg = self.db.system_config.find_one({"_id": "config"}) or {}
         if cfg.get("pace", "safe") != "safe":
+            saved_cap = cfg.get("cap_override")  # FAST wapas aane par restore hoga
             self.db.system_config.update_one({"_id": "config"}, {"$set": {"pace": "safe", "pace_set_by": "agents"}, "$unset": {"cap_override": ""}})
-            self.db.agent_state.update_one({"_id": "pace_governor"}, {"$set": {"downgraded_at": NOW, "reason": p.get("detail", "")[:200], "manual_safe": False}}, upsert=True)
+            self.db.agent_state.update_one({"_id": "pace_governor"}, {"$set": {"downgraded_at": NOW, "reason": p.get("detail", "")[:200], "manual_safe": False, "saved_cap_override": saved_cap}}, upsert=True)
             b.notes.append("⚙️ PACE → SAFE (auto). 24h clean → wapas FAST. Manual override: bot pe `pace fast`")
             return "pace fast → safe"
         return None
@@ -416,9 +423,16 @@ class Coder:
     def fix_pace_fast(self, p, b):
         cfg = self.db.system_config.find_one({"_id": "config"}) or {}
         if cfg.get("pace", "safe") != "fast":
-            self.db.system_config.update_one({"_id": "config"}, {"$set": {"pace": "fast", "pace_set_by": "agents"}, "$unset": {"cap_override": ""}})
+            gov = self.db.agent_state.find_one({"_id": "pace_governor"}) or {}
+            saved_cap = gov.get("saved_cap_override")
+            upd = {"$set": {"pace": "fast", "pace_set_by": "agents"}}
+            if saved_cap:
+                upd["$set"]["cap_override"] = int(saved_cap)
+            else:
+                upd["$unset"] = {"cap_override": ""}
+            self.db.system_config.update_one({"_id": "config"}, upd)
             self.db.agent_state.update_one({"_id": "pace_governor"}, {"$set": {"upgraded_at": NOW, "downgraded_at": 0}}, upsert=True)
-            b.notes.append("⚙️ PACE → FAST (auto, 48h clean)")
+            b.notes.append(f"⚙️ PACE → FAST (auto, 24h clean){' + cap ' + str(saved_cap) if saved_cap else ''}")
             return "pace safe → fast"
         return None
 
