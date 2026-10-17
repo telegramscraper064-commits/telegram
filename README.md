@@ -1,67 +1,117 @@
-# Telegram Automation Engine v4 (Render active/standby)
+# Telegram Automation Engine — v5.8.1 "self-regulating"
 
-Harvester (source channels se members scrape) + Injector (target group me add) + Admin bot.
-Do Render accounts, **ek time pe sirf ek chalu** — `render_switcher.py` (GitHub Actions, har 10 min) ye guarantee karta hai.
+Agri-exam students ko source channels se harvest karke target supergroup (`agriquizworld`) me add karne wala
+**24×7 self-regulating engine** + **AI agents supervisor**. Zero manual kaam ka lakshya: error khud pakdo → khud theek karo → report do.
 
-## Files
+> ⚠️ **Secrets policy (04 Oct):** koi bhi key/session string/URI **sirf GitHub Secrets ya MongoDB** me. Repo, code, logs, workspace files me kabhi nahi.
+> Repo **PRIVATE** hai (Actions budget 2000 min/mahina → ek hourly workflow).
+
+---
+
+## 1. Architecture
+
+```
+┌──────────────── Render (free) ────────────────┐      ┌──── MongoDB Atlas (free) ────┐
+│ ACC-2 telegram-w6do  ACTIVE  INSTANCE_ROLE=both│◄────►│ telegram_automation            │
+│ ACC-1 telegram-1-gt1q STANDBY (suspended)      │      │ accounts_pool, scraped_queue,  │
+│   main.py = FastAPI + Telethon                 │      │ master_blacklist, blocked_users│
+│   loops: injector · harvester · health_sweep   │      │ system_config, harvest_state,  │
+│          advocate · self_ping · admin bot      │      │ events, errors, agent_*        │
+└───────────────────────────────────────────────┘      └──────────────────────────────┘
+                 ▲ /health, deploy                                  ▲ read/write
+┌──────────── GitHub Actions: ops.yml (hourly, 17 * * * *) ─────────┴──────────────────┐
+│ keep_alive.py → render_switcher.py → agents.py (MASTER→WATCHER→ANALYST→CODER→MANAGER│
+│ →UPDATER→REPORTER)  — report Krishna ke Saved Messages me + engine bot `status`       │
+└──────────────────────────────────────────────────────────────────────────────────────┘
+```
+
 | File | Kaam |
 |---|---|
-| `main.py` | FastAPI app + Telethon engines (multi-instance safe: atomic account lock, dead-session detection) |
-| `render_switcher.py` | Symmetric: jo bhi service gire, dusri (resumable) auto-resume. Dono running → non-preferred suspend. Manual resume kabhi nahi |
-| `.github/workflows/render_switcher.yml` | Switcher ka cron (har 10 min) |
-| `keep_alive.py` + `.github/workflows/keep_alive.yml` | Har 5 min **sirf running** service ko ping (Render API se pehle status dekhta hai; suspended ko kabhi ping nahi). Read-only — kabhi suspend/resume nahi karta |
+| `main.py` | Engine (FastAPI + Telethon). Multi-instance safe: atomic account lock, unique per-process id, `STARTUP_DELAY`, deploy-overlap safe |
+| `agents.py` | Supervisor agents (v1.5.3). Hourly GitHub Actions se chalta hai |
+| `keep_alive.py` | Sirf **running** Render service ko ping (backup; asli keep-alive engine ka `self_ping_loop` har 4 min) |
+| `render_switcher.py` | Active gira → standby resume. Dono live → non-preferred suspend (session clash se bachne ke liye) |
+| `.github/workflows/ops.yml` | Hourly: keep-alive → switcher → agents (ek job, ~25 s, ~720 min/mahina) |
+| `.github/workflows/{agents,keep_alive,render_switcher,render_env}.yml` | Sirf `workflow_dispatch` (manual) |
 | `requirements.txt` | Render build deps |
-| `.env.example` | Saare env vars ka template |
 
-## Render setup (dono services same)
-- Build: `pip install -r requirements.txt`
-- Start: `uvicorn main:app --host 0.0.0.0 --port $PORT`
-- Env: `.env.example` dekho. Sirf `INSTANCE_ID` alag rakho (`render-A` / `render-B`).
-- Render #2 ko shuru me **manually Suspend** kar do — switcher zaroorat pe resume karega.
+### Render env (dono services same, sirf `INSTANCE_ID` alag)
+`INSTANCE_ROLE=both` · `ENABLE_ADMIN_BOT=true` · `STARTUP_DELAY=30` · `ACTIVE_HOURS_IST=8-23` · `TARGET_GROUP=agriquizworld` · `ADMIN_USERNAME=…` · `SELF_PING_URL=<apni URL>/health` · `MONGO_URI` · `API_ID` · `API_HASH` · `TELEGRAM_BOT_TOKEN`
+Build `pip install -r requirements.txt` · Start `uvicorn main:app --host 0.0.0.0 --port $PORT`
 
-## GitHub Secrets (switcher ke liye)
-`RENDER_API_KEY_1, SERVICE_ID_1, SERVICE_URL_1, RENDER_API_KEY_2, SERVICE_ID_2, SERVICE_URL_2, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID`
+### GitHub Secrets (13)
+`MONGO_URI, WATCHER_SESSION, API_ID, API_HASH, RENDER_API_KEY_1/2, SERVICE_ID_1/2, SERVICE_URL_1/2, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID`
 
-## Admin bot commands
-`status` · `spamcheck` · `breaker reset` · `harvest` · `harvest now` · `channel add|remove|enable|reset <name>` · `pause` · `resume` · `dead` · `revive <account_id>` · `unlock` · `help`
+---
 
-## Harvester (bandwidth-aware, checkpointed)
-- Har channel ka `last_msg_id` `harvest_state` collection me save — agli baar Telegram se **sirf naye messages** (`min_id`) aate hain.
-- Queue me `QUEUE_TARGET_PENDING` (1500) se zyada pending ho to harvest **skip** — bekaar download nahi.
-- Round har 3h; timestamp DB me, isliye deploy/restart pe round dobara nahi chalta.
-- Mongo per-channel batch queries (per-user nahi) — Atlas traffic bhi kam.
-- Channel 3x lagataar fail → auto-disable + Telegram alert; `channel enable <name>` se wapas.
-- Estimated bandwidth: pehla round ~5 MB, uske baad har round < 0.5 MB → mahine me < 100 MB harvester ka.
+## 2. Account state machine (v5)
 
-## Session rules (session kill se bachne ke liye)
-1. Ek session string = ek jagah. Local testing ke liye alag session banao.
-2. `accounts_pool` me duplicate session string kabhi mat rakho (alag `account_id` se bhi nahi).
-3. Session `dead` ho jaye → nayi string generate karo → DB me replace → bot pe `revive <account_id>`.
-4. Baar-baar deploy mat karo — har deploy = ek overlap window.
-
-## v5 — Self-regulating account state machine
 | State | Add | Harvest | Kaise nikle |
 |---|---|---|---|
 | 🟢 active | tier ke hisaab se | ✅ | — |
-| 🟡 probation | 2/din, 1 per session | ✅ | 3 din baad active |
-| 💤 resting | ✗ | ✅ | rest_until pe khud |
-| ⛔ limited | ✗ | ✅ | limited_until + SpamBot verify → probation |
-| 🚩 flagged | ✗ | ✅ | har 24h SpamBot; clear → probation |
-| 💀 session_dead | ✗ | ✗ | nayi string + `revive` |
+| 🟡 probation | T1 (3/din) | ✅ | 3 din clean → active |
+| 💤 resting | ✗ | ✅ | `rest_until` (group-throttle 3h / admin_required 6h) |
+| ⛔ limited | ✗ | ✅ | `limited_until` + SpamBot verify → probation |
+| 🚩 flagged | ✗ | ✅ | har 24h SpamBot recheck; clean → probation |
+| 💀 session_dead | ✗ | ✗ | nayi string DB me + bot `revive <id>` |
 
-Tiers: T1=2/din, T2=4, T3=6, T4=8. Strike → tier−1. 7 din clean → tier+1.
-Pacing: 2 adds/session, 150–200s gap, account switch 3–4 min, same account ≥45 min gap, 15% idle turns, 8–23 IST.
-Pace profiles (bot `pace safe|fast`, DB-synced): safe = 2/session, T1-4 2/4/6/8, cap 20 · fast = 3/session, 3 sessions/din (9/ID), T1-4 3/6/9/9, cap 60. Limit lagi to account khud tier neeche.
-Global cap default 20/din. Startup pe identity dedupe (ek Telegram user ki 2 entries → doosri disable).
+- **Strike** → tier −1 · **7 din clean** → tier +1 (max T4)
+- **`GROUP_PER_INVITER_DAILY = 5`** — group ki asli deewar: ek admin ~5 add/din ke baad `PeerFlood` (SpamBot clean) deta hai. Isliye koi tier 5 se upar nahi.
+- SpamBot classify: clean → group throttle (3h rest) · harsh/limited text → `limited` (date parse) · "number flagged" → `flagged`
+- Report-type limits ("inner peace" text) appeal nahi hoti; sirf harsh-number limits pe ADVOCATE kaam karta hai
 
-Bot: `status` `spamcheck` `events` `pause` `resume` `breaker reset` `revive <id>` `tier <id> <1-4>` `cap <n>` `pace safe|fast` `delete <id>` `harvest` `channel …`
+### Pace profiles (`system_config.pace`, bot `pace safe|fast`, `cap <n>`)
+| | adds/session | in-session gap | same-account gap | T1/T2/T3/T4 per din | global cap |
+|---|---|---|---|---|---|
+| safe | 2 | 150–200 s | 90 min | 2/4/5/5 | 45 |
+| fast | 2 | 120–180 s | 150 min | 3/5/5/5 | 60 (`cap_override` se badla — abhi **90**) |
 
-## AI Agents Supervisor (`agents.py`, har 30 min GitHub Actions)
-MASTER → WATCHER (DB/Render/heartbeats/errors padhta hai) → ANALYST (problem + severity + fix) → CODER (safe auto-fix: stale lock, stuck resting, stuck queue, pace→safe on floods, redeploy on hang/failed deploy; code bugs → GitHub issue with traceback) → MANAGER (problem lifecycle, dedup, escalation, resolve) → UPDATER (version drift, self-version) → REPORTER (Telegram: Krishna Saved Messages + engine bot `status` forward).
-Report policy: CRIT har run · WARN nayi problem pe / 3h · OK digest 6h + 09:00/21:00. Secrets: MONGO_URI, API_ID, API_HASH, WATCHER_SESSION.
-Engine v5.2: WARNING+ logs → `db.errors` (TTL 7d), loop heartbeats → `system_config.heartbeat`.
+Account switch gap 4–7 min · Active hours 08–23 IST · Breaker: 2 real floods ya 3 koi bhi /1h → 2h/12h pause.
+⚠️ Bot `pace <x>` `cap_override` hata deta hai → `pace fast` ke **baad** `cap 90` dobara bhejo. (Agents 1.5.2+ auto SAFE/FAST me cap yaad rakhta hai.)
 
-**Pace governor (agents):** FAST me trouble (2+ accounts naye limited/flagged 24h, 2+ floods, breaker, 20+ errors) → auto SAFE. 48h clean → auto FAST wapas. Bot pe `pace safe` = manual (governor upgrade nahi karega); `pace fast` = manual override.
+---
 
-## ADVOCATE agent (engine v5.3, `main.py`)
-Flagged/limited account → SpamBot complaint khud file karta hai, insaan jaisa: flag ke 3–20h baad (turant nahi), sirf 9–22 IST, buttons click karke (`Submit a complaint` → `No, I'll never…`), typing indicator, har account/attempt ke liye alag personal wording (naam, agri-student context, halki galti-maafi), max 3 attempts, 5 din gap. Manual complaint detect karke skip karta hai. Bot: `complain <id>` (turant queue), status me 🧑‍⚖️N = attempts. Env `ADVOCATE_ENABLED=false` band karne ke liye.
+## 3. Harvester (v5.8 always-on)
+- 24 source channels (`system_config.source_channels`), per-channel `last_msg_id` checkpoint (`harvest_state`)
+- **Active posters** hi usable (≈47% add success); silent member-list import = 0/15 → `unusable`
+- Queue: `pending` (username wale = usable) / `unusable` (bina username) / `invalid` / `done`
+- Harvest sirf non-adding accounts (limited/flagged/resting) karte hain — adding accounts ko haath nahi
+- 3× fail → channel auto-disable + alert; `channel enable <name>`
+
+## 4. Add pipeline (injector)
+1. Account chuno (state/tier/gap/lock) → 2. target `scraped_queue` se (blocklist + already-member prefilter) →
+3. `GetParticipantRequest` (already member? skip) → 4. `InviteToChannel` → 5. **verify** (`missing_invitees` + participant `date`) →
+6. `master_blacklist` me likho → 7. outcome classify (ok / flood → SpamBot / privacy / admin_required …)
+- **v5.6 blocklist:** jis target pe `flood_peer` aaye wo `blocked_users` me — koi account dobara touch nahi karta (bot `blocked`, `block/unblock <id>`)
+- Naya account checklist: verify `get_me` → DP/username/bio → SpamBot + group **mute** → group join → **admin (sirf Add users) + Remain Anonymous** → DB insert (probation T1)
+
+## 5. ADVOCATE (v5.6.3)
+Limited/flagged account ke liye SpamBot complaint khud file karta hai, insaan jaisa: anchor `advocate.flagged_at`, 09–22 IST, buttons click, personal wording, max 3 attempts, 5 din gap. Report-type limit → `NOT_APPEALABLE`, dobara try nahi. Bot `complain <id>`.
+
+## 6. Admin bot commands
+`status` · `spamcheck` · `events` · `pause` / `resume` · `breaker reset` · `revive <id>` · `tier <id> <1-4>` · `cap <n>` · `pace safe|fast` · `complain <id>` · `delete <id>` · `unlock` · `harvest` · `channel add|remove|enable|reset <name>` · `blocked` · `block <id>` / `unblock <id>` · `help`
+
+## 7. AI Agents Supervisor (`agents.py` v1.5.3, hourly)
+| Agent | Kaam |
+|---|---|
+| WATCHER | Tathya: /health dono services, heartbeats, config, adds 24h, pool, errors/events, queue, deploys, **reality check** (admin-log invites vs DB) |
+| ANALYST | Problems + severity (`svc_down`, `svc_two`, `no_addable`, `count_mismatch`, `errors`, `breaker`, `floods`, `queue_low`, `stale_deploy`…) + **Pace Governor**: FAST→SAFE on trouble (**sirf FAST hone ke baad** ke events), SAFE→FAST 24h clean |
+| CODER | Safe auto-fix: `unlock`, `flip_resting`, `release_processing`, `pace_safe/fast` (cap yaad), `wake_service`, `redeploy`; code bug → GitHub issue (main.py khud edit nahi karta) |
+| MANAGER | Problem lifecycle: dedup, seen count, resolve |
+| UPDATER | Version drift note (engine/agents), self-version record |
+| REPORTER | Krishna Saved Messages + engine bot `status` forward |
+| MASTER | Order + report policy: CRIT har run · WARN nayi/3h · OK digest 6h + 09:00/21:00 |
+
+Engine v5.2+: WARNING+ logs → `db.errors` (TTL 7d), loop heartbeats → `system_config.heartbeat`.
+
+## 8. Session rules (session kill se bachne ke liye)
+1. Ek session string = ek jagah (do IP se ek session → Telegram revoke kar deta hai — yahi pehla bada crash tha)
+2. `accounts_pool` me duplicate string kabhi nahi
+3. Phone pe "Terminate all other sessions" **kabhi nahi** → engine ki session mar jaati hai
+4. Baar-baar deploy nahi (har deploy = overlap window)
+5. `VERSION` bump + `/health` se verify har deploy pe
+
+## 9. Numbers (reference)
+- 16 accounts (Oct 2026), ~60/din FAST pe; 11 Oct 58 → 16 Oct 63 (record). Group 2,235 (04 Oct) → 2,869 (17 Oct)
+- Limits ka sach: ~75% user-report type (appeal nahi), baaki group throttle/number flag. IP/fingerprint ban: 0 case
+- Growth = accounts × 5/din. Zyada adds ke liye zyada accounts, gap kam karne se nahi.
