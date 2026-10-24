@@ -80,7 +80,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.8.1-self-regulating"
+VERSION = "5.8.2-self-regulating"
 
 
 class Config:
@@ -662,11 +662,14 @@ async def apply_verdict(account_id: str, info: dict, context: str) -> str:
 
     if v == "limited":
         until = info["until"] or (now_ts() + 48 * 3600)
-        strikes = a.get("strikes", 0) + (1 if a.get("state") != STATE_LIMITED else 0)
-        tier = max(1, a.get("tier", 2) - 1)
+        already = a.get("state") == STATE_LIMITED
+        strikes = a.get("strikes", 0) + (0 if already else 1)
+        # v5.8.2: tier sirf NAYI limit pe girao; health_sweep ke re-check pe (same episode) dobara mat girao
+        tier = a.get("tier", 2) if already else max(1, a.get("tier", 2) - 1)
         await set_state(account_id, STATE_LIMITED, f"{context}; till {ist(until)}", limited_until=until,
                         strikes=strikes, tier=tier, clean_since=0, **base)
-        await notify_admin(f"⛔ `{account_id}` LIMITED till *{ist(until)} IST* (strike #{strikes}, tier→{tier})\n{context}")
+        if not already:
+            await notify_admin(f"⛔ `{account_id}` LIMITED till *{ist(until)} IST* (strike #{strikes}, tier→{tier})\n{context}")
         return STATE_LIMITED
 
     if v == "flagged":
