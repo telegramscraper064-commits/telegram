@@ -49,7 +49,7 @@ import random
 import asyncio
 import logging
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from contextlib import asynccontextmanager
 
 import pytz
@@ -80,7 +80,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.8.2-self-regulating"
+VERSION = "5.8.3-self-regulating"
 
 
 class Config:
@@ -690,9 +690,11 @@ async def apply_verdict(account_id: str, info: dict, context: str) -> str:
             await notify_admin(f"✅ `{account_id}` clear ho gaya ({prev} → probation, 2 adds/din for {Config.PROBATION_DAYS} din)")
             return STATE_PROBATION
         if context.startswith("flood"):
-            # clean account pe flood = group-level throttle
-            await set_state(account_id, STATE_RESTING, "group throttle (SpamBot: clean)",
-                            rest_until=now_ts() + Config.GROUP_THROTTLE_REST_HOURS * 3600, **base)
+            # clean account pe flood = group-level per-inviter throttle. v5.8.3: aaj ke liye DONE —
+            # 3h baad retry karne se phir wahi throttle aata tha (24 Oct: Niki 2 ne 3 baar khaya), isliye agle window tak rest.
+            until = next_window_start_ts()
+            await set_state(account_id, STATE_RESTING, "group throttle (SpamBot: clean) — done for today",
+                            rest_until=until, **base)
             return STATE_RESTING
         await db.accounts_pool.update_one({"account_id": account_id}, {"$set": base})
         return prev or STATE_ACTIVE
@@ -723,16 +725,17 @@ async def block_user(uid: int, doc: dict, account_id: str, code: str):
 
 
 async def handle_flood(client: TelegramClient, account_id: str, code: str, repeat_target: bool = False):
+    """Returns (new_state, spambot_verdict)."""
     info = await ask_spambot(client)
     if repeat_target and info["verdict"] == "ok":
-        # target khud flood-magnet hai (doosre account ne bhi isi pe flood khaya), account clean → chhota rest, breaker me nahi ginte
+        # target khud flood-magnet hai (pehle bhi isi pe flood aaya), account clean → chhota rest, breaker me nahi ginte
         await set_state(account_id, STATE_RESTING, "flood on known magnet (SpamBot: clean)", rest_until=now_ts() + 45 * 60)
         await log_event("flood", account_id, code=code, verdict=info["verdict"], new_state=STATE_RESTING, magnet=True)
-        return STATE_RESTING
+        return STATE_RESTING, info["verdict"]
     st = await apply_verdict(account_id, info, f"flood:{code}")
     await log_event("flood", account_id, code=code, verdict=info["verdict"], new_state=st)
     await record_flood_for_breaker(account_id, info["verdict"])
-    return st
+    return st, info["verdict"]
 
 
 async def record_flood_for_breaker(account_id: str, verdict: str):
@@ -867,6 +870,19 @@ def in_active_hours() -> bool:
         return True
     h = datetime.now(Config.IST).hour
     return s <= h < e if s < e else (h >= s or h < e)
+
+
+def next_window_start_ts(jitter_max: int = 3600) -> float:
+    """Agle active-window (ACTIVE_HOURS_IST start) ka epoch + random jitter. Group-throttle ke baad account 'aaj ke liye done'."""
+    try:
+        s, _ = (int(x) for x in Config.ACTIVE_HOURS_IST.split("-"))
+    except Exception:
+        s = 8
+    now_ist = datetime.now(Config.IST)
+    start = now_ist.replace(hour=s, minute=0, second=0, microsecond=0)
+    if start <= now_ist:
+        start += timedelta(days=1)
+    return start.timestamp() + random.uniform(0, jitter_max)
 
 
 async def is_paused() -> bool:
@@ -1225,7 +1241,7 @@ async def inject_session(client: TelegramClient, acc: str, account: dict) -> tup
         attempts += 1
         # FIX 4: username wale users pehle (resolve reliable), phir baaki
         doc = await db.scraped_queue.find_one_and_update(
-            {"status": "pending", "username": {"$nin": [None, ""]}},
+            {"status": "pending", "username": {"$nin": [None, ""]}, "not_before": {"$not": {"$gt": now_ts()}}},
             {"$set": {"status": "processing", "processing_at": now_ts(), "processing_by": acc}}, sort=[("_id", ASCENDING)])
         if not doc:
             return done, "queue_low"   # v5.8: sirf usable (username) list se add; bina-username docs 'unusable' me rehte hain
@@ -1280,11 +1296,20 @@ async def inject_session(client: TelegramClient, acc: str, account: dict) -> tup
             continue
         logger.warning(f"❌ [{acc}] {uid}: {code}")
         if code.startswith("flood"):
-            # v5.6 (user rule): jis target pe flood/spam aaya, use turant BLOCK list me daalo — koi account dobara touch nahi karega.
-            # (17 Sep: ek hi target ne 6 floods + 2 breaker trips karaye kyunki re-pend hokar phir pehla uthta tha.)
-            already = await db.blocked_users.find_one({"user_id": uid}, {"_id": 1})
-            await block_user(uid, doc, acc, code)
-            await handle_flood(client, acc, code, repeat_target=bool(already))
+            # v5.6 (user rule): jis target ki wajah se ASLI flood/spam aaya, use BLOCK list me daalo — koi account dobara touch nahi karega.
+            # v5.8.3: pehle SpamBot se poocho. Account clean (= group per-inviter throttle) aur target pehli baar → target nirdosh,
+            #         block nahi; 2 din baad ke liye wapas queue me (not_before, taaki re-pend hokar phir pehla na uthe — 17 Sep wala case).
+            #         Wahi target doosri baar flood karaye (magnet) ya SpamBot limited/flagged/unknown bole → block.
+            prior = bool(await db.blocked_users.find_one({"user_id": uid}, {"_id": 1})) or int(doc.get("throttle_hits") or 0) >= 1
+            st, verdict = await handle_flood(client, acc, code, repeat_target=prior)
+            if verdict == "ok" and not prior:
+                await db.scraped_queue.update_one({"_id": doc["_id"]}, {
+                    "$set": {"status": "pending", "last_flood_at": now_ts(), "not_before": now_ts() + 2 * 86400},
+                    "$inc": {"throttle_hits": 1}, "$unset": {"processing_at": "", "processing_by": ""}})
+                await log_event("requeue", acc, user_id=uid, code=code, note="group throttle (SpamBot clean) — target not blocked")
+                logger.info(f"↩️ {uid} (@{doc.get('username')}) requeued (not_before +2d) — group throttle, account clean")
+            else:
+                await block_user(uid, doc, acc, code if verdict != "ok" else f"{code} (repeat target)")
             return done, "flood"
         if code.startswith("admin_required"):
             await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {"status": "pending"}, "$unset": {"processing_at": "", "processing_by": ""}})
