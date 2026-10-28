@@ -30,7 +30,7 @@ import traceback
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-AGENTS_VERSION = "1.5.3"
+AGENTS_VERSION = "1.5.4"
 IST = timezone(timedelta(hours=5, minutes=30))
 NOW = time.time()
 
@@ -153,6 +153,9 @@ class Watcher:
         o["processing_stale"] = self.db.scraped_queue.count_documents({"status": "processing", "processing_at": {"$lt": NOW - 3600}})
         o["errors"] = list(self.db.errors.find({"t": {"$gt": NOW - 1800}}).sort("t", -1).limit(50))
         o["errors_24h"] = self.db.errors.count_documents({"t": {"$gt": NOW - 86400}})
+        # 1.5.4: flood/block ki log-lines "errors" collection me bhi jaati hain (per flood 2 lines) — ye info hain, trouble nahi.
+        o["errors_24h_real"] = self.db.errors.count_documents({"t": {"$gt": NOW - 86400},
+                                                               "msg": {"$not": {"$regex": r"^(❌ \[\S+\] \d+: flood_peer|🚫 \d+ .*BLOCKED|↩️ )"}}})
         o["events"] = list(self.db.events.find({"t": {"$gt": NOW - 1800}}).sort("t", -1).limit(100))
         o["floods_24h"] = self.db.events.count_documents({"t": {"$gt": NOW - 86400}, "kind": {"$in": ["flood", "limit"]}, "verdict": {"$ne": "ok"}})
         o["throttle_floods_24h"] = self.db.events.count_documents({"t": {"$gt": NOW - 86400}, "kind": "flood", "verdict": "ok"})
@@ -308,10 +311,12 @@ class Analyst:
             trouble.append(f"{len(newly_limited)} accounts limited/flagged since FAST: {newly_limited}")
         if floods_window >= 2:
             trouble.append(f"{floods_window} floods since FAST")
-        if cfg["breaker_until"] > NOW:
-            trouble.append("breaker open")
-        if o["errors_24h"] >= 20:
-            trouble.append(f"{o['errors_24h']} errors 24h")
+        # 1.5.4: breaker sirf tab trouble hai jab usme ASLI (SpamBot != ok) flood ho; clean-verdict (group throttle / magnet
+        # target) wala 2h breaker account-safety ka issue nahi — us pe FAST→SAFE karke poora agla din cap 45 pe nahi khona.
+        if cfg["breaker_until"] > NOW and floods_window > 0:
+            trouble.append("breaker open (real floods)")
+        if o.get("errors_24h_real", o["errors_24h"]) >= 20:
+            trouble.append(f"{o.get('errors_24h_real', o['errors_24h'])} real errors 24h")
         if pace == "fast" and trouble:
             add("pace_downgrade", "WARN", "Pace governor: FAST → SAFE (trouble detected)", "; ".join(trouble),
                 "auto; 24h clean ke baad wapas fast", auto="pace_safe")
