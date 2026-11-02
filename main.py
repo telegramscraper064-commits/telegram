@@ -82,7 +82,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.9.1-quality"
+VERSION = "5.9.2-quality"
 
 
 class Config:
@@ -276,7 +276,7 @@ class Database:
         await idx(self.master_blacklist, [("added_at", ASCENDING)])
         await idx(self.blocked_users, [("user_id", ASCENDING)], unique=True)
         await idx(self.source_stats, [("channel", ASCENDING)], unique=True)
-        await idx(self.scraped_queue, [("status", ASCENDING), ("score", DESCENDING), ("_id", ASCENDING)])   # v5.9 quality pick
+        await idx(self.scraped_queue, [("status", ASCENDING), ("score", DESCENDING), ("_id", ASCENDING)], name="quality_pick")   # v5.9
         await idx(self.harvest_state, [("channel", ASCENDING)], unique=True)
         await idx(self.events, [("t", ASCENDING)], expireAfterSeconds=30 * 86400)
         await idx(self.errors, [("t", ASCENDING)], expireAfterSeconds=7 * 86400)
@@ -1135,6 +1135,52 @@ async def scorer_pass(client: TelegramClient, account_id: str, budget: int) -> i
     return scored
 
 
+async def bulk_scorer_tick():
+    """v5.9.1 backfill accelerator: jis account ne sabse zyada unscored docs scrape kiye (Niki: 17.5k), use idle hote hi
+    (daily cap full / gap me / resting / raat) claim karke 100-per-call bulk scoring. Har 20 min max ek pass. Read-only."""
+    cfg = await db.system_config.find_one({"_id": "config"}, {"scorer_last": 1}) or {}
+    if now_ts() - float(cfg.get("scorer_last") or 0) < 1200:
+        return
+    top = None
+    async for r in db.scraped_queue.aggregate([{"$match": {"status": "pending", "username": {"$nin": [None, ""]}, "score": {"$exists": False}, "access_hash": {"$ne": None}}},
+                                               {"$group": {"_id": "$scraped_by", "n": {"$sum": 1}}}, {"$sort": {"n": -1}}, {"$limit": 1}]):
+        top = r
+    if not top or top["n"] < 50:
+        return
+    owner = top["_id"]
+    now = now_ts()
+    idle = {"$or": [{"state": {"$in": [STATE_FLAGGED, STATE_LIMITED]}}, {"rest_until": {"$gt": now}},
+                    {"last_used": {"$gt": now - Config.SAME_ACCOUNT_MIN_GAP}},
+                    {"$expr": {"$gte": ["$daily_adds", {"$switch": {"branches": [{"case": {"$eq": ["$tier", t]}, "then": d} for t, d in Config.TIER_DAILY.items()], "default": 2}}]}}]}
+    if in_active_hours():
+        account = await claim_account({"account_id": owner, "state": {"$ne": STATE_DEAD}, **idle}, "last_harvest_time")
+    else:
+        account = await claim_account({"account_id": owner, "state": {"$ne": STATE_DEAD}}, "last_harvest_time")
+    if not account:
+        return
+    await db.system_config.update_one({"_id": "config"}, {"$set": {"scorer_last": now_ts()}})
+    client = make_client(account["session_string"], owner)
+    hb = asyncio.create_task(lock_heartbeat(owner))
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            await mark_session_dead(owner, "unauthorized")
+            return
+        n = await scorer_pass(client, owner, Config.SCORER_PER_ROUND)
+        logger.info(f"🎯 bulk scorer via {owner}: {n} (remaining unscored by this acc: {max(0, top['n'] - n)})")
+    except DEAD_SESSION_ERRORS as e:
+        await mark_session_dead(owner, type(e).__name__)
+    except Exception as e:
+        logger.warning(f"bulk scorer ({owner}): {type(e).__name__}: {e}")
+    finally:
+        hb.cancel()
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        await release_account(owner)
+
+
 async def resolve_entity(client: TelegramClient, doc: dict):
     uid = doc.get("user_id")
     if doc.get("username"):
@@ -1388,6 +1434,10 @@ async def harvester_engine():
             interval = 3600 if pending < Config.QUEUE_TARGET_PENDING else Config.HARVEST_INTERVAL_SECONDS
             wait = interval - (now_ts() - float(cfg.get("harvest_last_round") or 0))
             if wait > 0:
+                try:
+                    await bulk_scorer_tick()      # v5.9.1: harvest ke beech ke waqt me backfill scoring
+                except Exception as e:
+                    logger.warning(f"bulk scorer tick: {type(e).__name__}: {e}")
                 await asyncio.sleep(min(wait, 300))
                 continue
             # v5.8: harvest SIRF un accounts se jo abhi add nahi kar rahe — flagged/limited/resting (rest me), ya jinka daily cap
