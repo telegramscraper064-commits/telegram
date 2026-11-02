@@ -55,12 +55,14 @@ from contextlib import asynccontextmanager
 import pytz
 from fastapi import FastAPI
 from motor.motor_asyncio import AsyncIOMotorClient
-from pymongo import ReturnDocument, ASCENDING
+from pymongo import ReturnDocument, ASCENDING, DESCENDING
 from pymongo.errors import BulkWriteError
 
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
-from telethon.tl.types import InputPeerUser, User
+from telethon.tl.types import (InputPeerUser, InputUser, User, UserStatusOnline, UserStatusRecently, UserStatusLastWeek,
+                               UserStatusLastMonth, UserStatusOffline, UserStatusEmpty, UserProfilePhotoEmpty)
+from telethon.tl.functions.users import GetUsersRequest
 from telethon.tl.functions.channels import InviteToChannelRequest, JoinChannelRequest, GetParticipantRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest
 from telethon.tl.functions.contacts import UnblockRequest
@@ -80,7 +82,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.8.3-self-regulating"
+VERSION = "5.9.0-quality"
 
 
 class Config:
@@ -142,6 +144,9 @@ class Config:
 
     # ---- flood / limit handling ----
     GROUP_THROTTLE_REST_HOURS = 3
+    # v5.9 target quality scoring: score < QUALITY_MIN → 'low_quality' (peeche; queue khali ho tabhi uthte hain)
+    QUALITY_MIN = int(os.getenv("QUALITY_MIN", "30"))
+    SCORER_PER_ROUND = int(os.getenv("SCORER_PER_ROUND", "1500"))        # harvester round me kitne purane docs score karein
     UNKNOWN_FLOOD_REST_HOURS = 24
     FLAGGED_RECHECK_HOURS = 24
     # ---- ADVOCATE agent (auto SpamBot complaint, human-like) ----
@@ -669,6 +674,7 @@ async def apply_verdict(account_id: str, info: dict, context: str) -> str:
         await set_state(account_id, STATE_LIMITED, f"{context}; till {ist(until)}", limited_until=until,
                         strikes=strikes, tier=tier, clean_since=0, **base)
         if not already:
+            await attribute_limit_to_sources(account_id)   # v5.9
             await notify_admin(f"⛔ `{account_id}` LIMITED till *{ist(until)} IST* (strike #{strikes}, tier→{tier})\n{context}")
         return STATE_LIMITED
 
@@ -924,6 +930,208 @@ async def join_target(client: TelegramClient):
     return await client.get_entity(target)
 
 
+# ==========================================================
+# v5.9 TARGET QUALITY SCORING
+#   "ye banda add karne layak hai?" — 0..100. Signals: last seen, source-group activity, profile, account age,
+#   naam/username, source ka track record (success% + kitni limits us source ke targets ne karwayi).
+#   Queue pick: score desc (>= QUALITY_MIN) → unscored (purane pehle) → low (sirf jab aur kuch na ho).
+# ==========================================================
+_AGRI_RE = re.compile(r"(agri|agro|afo|bsc|b\.sc|msc|kisan|krishi|farm|ibps|nabard|horti|veter|vet\b|soil|crop|jrf|icar|"
+                      r"uppsc|upsssc|sarkari|exam|student|officer|rajput|yadav|kumar|singh|patel|sharma|verma|patil|reddy|"
+                      r"gupta|mishra|pandey|tiwari|chaudhary|jat\b|maurya|nishad|dubey)", re.I)
+_EMOJI_RE = re.compile("[\U0001F300-\U0001FAFF\u2600-\u27BF\U0001F900-\U0001F9FF]")
+_FOREIGN_RE = re.compile("[\u0400-\u04FF\u0600-\u06FF\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF\u0E00-\u0E7F]")
+_SOURCE_STATS: dict = {"at": 0.0, "data": {}}
+
+
+def status_label(u) -> tuple[str, float | None]:
+    st = getattr(u, "status", None)
+    if isinstance(st, UserStatusOnline): return "online", now_ts()
+    if isinstance(st, UserStatusRecently): return "recently", None
+    if isinstance(st, UserStatusLastWeek): return "week", None
+    if isinstance(st, UserStatusLastMonth): return "month", None
+    if isinstance(st, UserStatusOffline):
+        try:
+            return "offline", st.was_online.timestamp()
+        except Exception:
+            return "offline", None
+    if isinstance(st, UserStatusEmpty): return "empty", None
+    return "unknown", None
+
+
+def quality_score(uid: int, username: str | None, name: str | None, *, status: str = "unknown", last_online: float | None = None,
+                  has_photo: bool | None = None, premium: bool = False, bad: bool = False,
+                  last_msg_at: float | None = None, msg_count: int = 0, source: str | None = None) -> tuple[int, dict]:
+    """Pure function — returns (score 0..100, parts)."""
+    if bad:
+        return 0, {"bad": -100}
+    parts: dict[str, int] = {"base": 40}
+    # last seen
+    if status in ("online", "recently"): parts["seen"] = 30
+    elif status == "week": parts["seen"] = 15
+    elif status == "month": parts["seen"] = 0
+    elif status == "offline":
+        days = (now_ts() - last_online) / 86400 if last_online else 999
+        parts["seen"] = 20 if days < 3 else 12 if days < 7 else 0 if days < 30 else -20
+    elif status == "empty": parts["seen"] = -15
+    else: parts["seen"] = -5      # unknown/hidden
+    # activity in source group
+    if last_msg_at:
+        days = (now_ts() - last_msg_at) / 86400
+        parts["active"] = 25 if days < 30 else 15 if days < 90 else 5 if days < 180 else 0
+    parts["msgs"] = min(15, 5 * int(msg_count or 0))
+    # profile
+    if has_photo is not None: parts["photo"] = 10 if has_photo else -5
+    if premium: parts["premium"] = 5
+    # account age (id ≈ creation order)
+    parts["age"] = 10 if uid < 1_000_000_000 else 5 if uid < 3_000_000_000 else 0 if uid < 7_500_000_000 else -10
+    # name / username
+    text = f"{name or ''} {username or ''}"
+    if _AGRI_RE.search(text): parts["kw"] = 10
+    if len(_EMOJI_RE.findall(name or "")) >= 2: parts["emoji"] = -10
+    if _FOREIGN_RE.search(name or ""): parts["foreign"] = -15
+    if username and re.search(r"\d{4,}$", username): parts["digits"] = -5
+    # source track record
+    st = _SOURCE_STATS["data"].get(_channel_key(source)) if source else None
+    if st:
+        if st.get("tried", 0) >= 30:
+            parts["src"] = max(-10, min(10, int((st["rate"] - 0.5) * 40)))
+        if st.get("limits"):
+            parts["src_lim"] = -min(20, 10 * int(st["limits"]))
+    return max(0, min(100, sum(parts.values()))), parts
+
+
+def user_signals(u: User) -> dict:
+    """Telegram User object → score inputs (free, no extra calls)."""
+    lab, lo = status_label(u)
+    photo = getattr(u, "photo", None)
+    return {"status": lab, "last_online": lo, "has_photo": bool(photo) and not isinstance(photo, UserProfilePhotoEmpty),
+            "premium": bool(getattr(u, "premium", False)),
+            "bad": bool(getattr(u, "bot", False) or getattr(u, "deleted", False) or getattr(u, "scam", False) or getattr(u, "fake", False))}
+
+
+def score_doc_fields(u: User | None, uid: int, username, name, source, last_msg_at=None, msg_count=0) -> dict:
+    sig = user_signals(u) if u is not None else {}
+    sc, parts = quality_score(uid, username, name, last_msg_at=last_msg_at, msg_count=msg_count, source=source, **sig)
+    out = {"score": sc, "score_parts": parts, "scored_at": now_ts()}
+    if u is not None:
+        out.update({"tg_status": sig["status"], "last_online": sig["last_online"], "has_photo": sig["has_photo"], "premium": sig["premium"]})
+    if last_msg_at:
+        out["last_msg_at"] = last_msg_at
+    if msg_count:
+        out["msg_count"] = msg_count
+    return out
+
+
+async def refresh_source_stats(force: bool = False):
+    """Per source: tried/added/rate (+ limits attributed). 30 min cache in-process, DB me `source_stats` collection."""
+    if not force and now_ts() - _SOURCE_STATS["at"] < 1800:
+        return _SOURCE_STATS["data"]
+    data: dict = {}
+    try:
+        pipe = [{"$match": {"status": {"$in": ["added", "invalid", "blocked"]}}},
+                {"$group": {"_id": {"s": "$source_channel", "st": "$status"}, "n": {"$sum": 1}}}]
+        async for r in db.scraped_queue.aggregate(pipe):
+            k = _channel_key(r["_id"]["s"] or "?")
+            d = data.setdefault(k, {"tried": 0, "added": 0, "limits": 0})
+            d["tried"] += r["n"]
+            if r["_id"]["st"] == "added":
+                d["added"] += r["n"]
+        async for r in db.source_stats.find({}):
+            data.setdefault(r["channel"], {"tried": 0, "added": 0, "limits": 0})["limits"] = int(r.get("limits") or 0)
+        for k, d in data.items():
+            d["rate"] = d["added"] / d["tried"] if d["tried"] else 0.5
+            await db.source_stats.update_one({"channel": k}, {"$set": {"tried": d["tried"], "added": d["added"], "rate": round(d["rate"], 3), "updated": now_ts()}}, upsert=True)
+    except Exception as e:
+        logger.warning(f"source_stats: {type(e).__name__}: {e}")
+    _SOURCE_STATS.update({"at": now_ts(), "data": data})
+    return data
+
+
+async def attribute_limit_to_sources(account_id: str):
+    """Account limited hua → uske pichhle 48h ke adds ke sources ko 'limits' penalty (report wahin se aayi hogi)."""
+    try:
+        since = now_ts() - 48 * 3600
+        ids = [d["user_id"] async for d in db.master_blacklist.find({"added_by": account_id, "added_at": {"$gt": since}}, {"user_id": 1})]
+        if not ids:
+            return
+        srcs: dict[str, int] = {}
+        async for d in db.scraped_queue.find({"user_id": {"$in": ids}}, {"source_channel": 1}):
+            k = _channel_key(d.get("source_channel") or "?")
+            srcs[k] = srcs.get(k, 0) + 1
+        for k in srcs:
+            await db.source_stats.update_one({"channel": k}, {"$inc": {"limits": 1}, "$push": {"limit_log": {"t": now_ts(), "acc": account_id, "n": srcs[k]}}}, upsert=True)
+        _SOURCE_STATS["at"] = 0
+        logger.info(f"📉 limit on {account_id} attributed to sources {srcs}")
+    except Exception as e:
+        logger.warning(f"attribute_limit: {type(e).__name__}: {e}")
+
+
+async def pick_target(acc: str):
+    """Queue pick with quality: good scored → unscored (oldest) → low (sirf jab kuch aur na ho)."""
+    base = {"status": "pending", "username": {"$nin": [None, ""]}, "not_before": {"$not": {"$gt": now_ts()}}}
+    upd = {"$set": {"status": "processing", "processing_at": now_ts(), "processing_by": acc}}
+    doc = await db.scraped_queue.find_one_and_update({**base, "score": {"$gte": Config.QUALITY_MIN}}, upd, sort=[("score", DESCENDING), ("_id", ASCENDING)])
+    if doc:
+        return doc, "scored"
+    doc = await db.scraped_queue.find_one_and_update({**base, "score": {"$exists": False}}, upd, sort=[("_id", ASCENDING)])
+    if doc:
+        return doc, "unscored"
+    doc = await db.scraped_queue.find_one_and_update({**base, "score": {"$lt": Config.QUALITY_MIN}}, upd, sort=[("score", DESCENDING), ("_id", ASCENDING)])
+    return doc, "low"
+
+
+async def scorer_pass(client: TelegramClient, account_id: str, budget: int) -> int:
+    """Backfill: purane unscored pending docs ko score karo. Jo docs isi account ne scrape kiye → GetUsersRequest 100/batch
+    (1 call per 100). Baaki → username resolve, 2-4 s gap, limited. Read-only."""
+    await refresh_source_stats()
+    scored = 0
+    # (a) own-scraped docs: access_hash isi session ka hai → bulk
+    own = [d async for d in db.scraped_queue.find({"status": "pending", "username": {"$nin": [None, ""]}, "score": {"$exists": False},
+                                                     "scraped_by": account_id, "access_hash": {"$ne": None}}).sort("_id", ASCENDING).limit(budget)]
+    for i in range(0, len(own), 100):
+        chunk = own[i:i + 100]
+        try:
+            users = await client(GetUsersRequest([InputUser(d["user_id"], d["access_hash"]) for d in chunk]))
+        except FloodWaitError as e:
+            await asyncio.sleep(min(e.seconds, 120)); break
+        except Exception as e:
+            logger.info(f"scorer bulk: {type(e).__name__}"); break
+        by_id = {u.id: u for u in users if isinstance(u, User)}
+        for d in chunk:
+            u = by_id.get(d["user_id"])
+            fields = score_doc_fields(u, d["user_id"], d.get("username"), d.get("name"), d.get("source_channel"),
+                                      d.get("last_msg_at"), d.get("msg_count") or 0)
+            fields["score_src"] = "bulk" if u else "bulk_miss"
+            await db.scraped_queue.update_one({"_id": d["_id"]}, {"$set": fields})
+            scored += 1
+        await asyncio.sleep(random.uniform(2, 4))
+    # (b) others: resolve by username (queue head first), small budget
+    rest_budget = max(0, min(150, budget - scored))
+    if rest_budget:
+        others = [d async for d in db.scraped_queue.find({"status": "pending", "username": {"$nin": [None, ""]}, "score": {"$exists": False}})
+                  .sort("_id", ASCENDING).limit(rest_budget)]
+        for d in others:
+            try:
+                e = await client.get_entity(d["username"])
+                u = e if isinstance(e, User) and e.id == d["user_id"] else None
+            except FloodWaitError as e:
+                await asyncio.sleep(min(e.seconds, 120)); break
+            except Exception:
+                u = None
+            fields = score_doc_fields(u, d["user_id"], d.get("username"), d.get("name"), d.get("source_channel"),
+                                      d.get("last_msg_at"), d.get("msg_count") or 0)
+            fields["score_src"] = "resolve" if u else "resolve_miss"
+            if u is None:
+                fields["status"] = "invalid"; fields["reason"] = "unresolvable@score"
+            await db.scraped_queue.update_one({"_id": d["_id"]}, {"$set": fields})
+            scored += 1
+            await asyncio.sleep(random.uniform(2, 4))
+    if scored:
+        logger.info(f"🎯 scorer ({account_id}): {scored} docs scored")
+    return scored
+
+
 async def resolve_entity(client: TelegramClient, doc: dict):
     uid = doc.get("user_id")
     if doc.get("username"):
@@ -1024,14 +1232,23 @@ async def harvest_channel(client: TelegramClient, account_id: str, channel: str)
     last_id = int(st.get("last_msg_id") or 0)
     limit = Config.HARVEST_INITIAL_LIMIT if last_id == 0 else Config.HARVEST_MAX_NEW_PER_RUN
     senders: dict[int, User] = {}
+    activity: dict[int, dict] = {}      # v5.9: sid → {last: epoch, n: msgs}
     newest_id, newest_date, n = last_id, st.get("last_msg_date"), 0
 
     def _take(m):
         sid = m.sender_id
-        if sid and sid > 0 and sid not in senders:
-            u = m.sender
-            if isinstance(u, User) and not u.bot and not u.deleted:
-                senders[sid] = u
+        if sid and sid > 0:
+            if sid not in senders:
+                u = m.sender
+                if isinstance(u, User) and not u.bot and not u.deleted:
+                    senders[sid] = u
+            if sid in senders:
+                a = activity.setdefault(sid, {"last": 0.0, "n": 0})
+                a["n"] += 1
+                try:
+                    a["last"] = max(a["last"], m.date.timestamp())
+                except Exception:
+                    pass
 
     # (a) naye messages (incremental)
     async for m in client.iter_messages(channel, limit=limit, min_id=last_id):
@@ -1063,11 +1280,19 @@ async def harvest_channel(client: TelegramClient, account_id: str, channel: str)
             known.add(d["user_id"])
         async for d in db.blocked_users.find({"user_id": {"$in": ids}}, {"user_id": 1}):
             known.add(d["user_id"])   # DO-NOT-TOUCH list
-        docs = [{"user_id": uid, "access_hash": getattr(u, "access_hash", None), "username": getattr(u, "username", None),
-                 "name": f"{u.first_name or ''} {u.last_name or ''}".strip(), "source_channel": channel,
-                 "scraped_by": account_id, "scraped_at": datetime.now(pytz.utc),
+        await refresh_source_stats()
+        docs = []
+        for uid, u in senders.items():
+            if uid in known:
+                continue
+            nm = f"{u.first_name or ''} {u.last_name or ''}".strip()
+            act = activity.get(uid, {})
+            d = {"user_id": uid, "access_hash": getattr(u, "access_hash", None), "username": getattr(u, "username", None),
+                 "name": nm, "source_channel": channel, "scraped_by": account_id, "scraped_at": datetime.now(pytz.utc),
                  "status": "pending" if getattr(u, "username", None) else "unusable"}   # v5.8: usable list = username wale
-                for uid, u in senders.items() if uid not in known]
+            d.update(score_doc_fields(u, uid, d["username"], nm, channel, act.get("last") or None, act.get("n") or 0))   # v5.9
+            d["score_src"] = "harvest"
+            docs.append(d)
         if docs:
             try:
                 inserted = len((await db.scraped_queue.insert_many(docs, ordered=False)).inserted_ids)
@@ -1108,10 +1333,19 @@ async def harvest_members(client: TelegramClient, account_id: str, channel: str,
     for col in (db.master_blacklist, db.scraped_queue, db.blocked_users):
         async for d in col.find({"user_id": {"$in": ids}}, {"user_id": 1}):
             known.add(d["user_id"])
-    docs = [{"user_id": uid, "access_hash": u.access_hash, "username": u.username,
-             "name": f"{u.first_name or ''} {u.last_name or ''}".strip(), "source_channel": channel, "via": "members",
+    await refresh_source_stats()
+    docs = []
+    for uid, u in seen.items():
+        if uid in known:
+            continue
+        nm = f"{u.first_name or ''} {u.last_name or ''}".strip()
+        d = {"user_id": uid, "access_hash": u.access_hash, "username": u.username, "name": nm, "source_channel": channel, "via": "members",
              "scraped_by": account_id, "scraped_at": datetime.now(pytz.utc), "status": "pending"}
-            for uid, u in seen.items() if uid not in known][:cap]
+        d.update(score_doc_fields(u, uid, u.username, nm, channel))   # v5.9 (silent members: activity 0 → seen/profile decide)
+        d["score_src"] = "members"
+        docs.append(d)
+        if len(docs) >= cap:
+            break
     inserted = 0
     if docs:
         try:
@@ -1190,6 +1424,13 @@ async def harvester_engine():
                         raise
                     except Exception as e:
                         await mark_channel_failed(ch, f"{type(e).__name__}: {e}")
+                # v5.9: isi idle account se queue-head ke purane docs score karo (read-only)
+                try:
+                    await scorer_pass(client, acc, Config.SCORER_PER_ROUND)
+                except DEAD_SESSION_ERRORS:
+                    raise
+                except Exception as e:
+                    logger.warning(f"scorer ({acc}): {type(e).__name__}: {e}")
                 await db.accounts_pool.update_one({"account_id": acc}, {"$set": {"last_harvest_time": now_ts()}, "$inc": {"total_harvested": total}})
                 await db.system_config.update_one({"_id": "config"}, {"$set": {"harvest_last_round": now_ts()}})
                 logger.info(f"🕷️ Round done +{total}. Next in {Config.HARVEST_INTERVAL_SECONDS // 60} min")
@@ -1237,12 +1478,11 @@ async def inject_session(client: TelegramClient, acc: str, account: dict) -> tup
     done = 0
     attempts = 0
     max_attempts = todo * 3 + 2          # skips/unresolvable session ko nahi todte; sirf successful adds ginte hain
+    low_skips = 0
     while done < todo and attempts < max_attempts:
         attempts += 1
-        # FIX 4: username wale users pehle (resolve reliable), phir baaki
-        doc = await db.scraped_queue.find_one_and_update(
-            {"status": "pending", "username": {"$nin": [None, ""]}, "not_before": {"$not": {"$gt": now_ts()}}},
-            {"$set": {"status": "processing", "processing_at": now_ts(), "processing_by": acc}}, sort=[("_id", ASCENDING)])
+        # v5.9: quality-first pick (score desc) → unscored → low
+        doc, lane = await pick_target(acc)
         if not doc:
             return done, "queue_low"   # v5.8: sirf usable (username) list se add; bina-username docs 'unusable' me rehte hain
         uid = doc["user_id"]
@@ -1258,6 +1498,17 @@ async def inject_session(client: TelegramClient, acc: str, account: dict) -> tup
         if not user:
             await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {"status": "invalid", "reason": "unresolvable"}})
             continue
+        # v5.9 JIT re-score: abhi-abhi resolve hua user = taaza last-seen. Low → skip (low_quality), slot kisi behtar ko.
+        fresh = score_doc_fields(user, uid, doc.get("username"), doc.get("name"), doc.get("source_channel"), doc.get("last_msg_at"), doc.get("msg_count") or 0)
+        fresh["score_src"] = "jit"
+        if fresh["score"] < Config.QUALITY_MIN and lane != "low" and low_skips < 6:
+            low_skips += 1
+            attempts -= 1   # low skip session ka attempt nahi khata
+            await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {**fresh, "status": "pending"}, "$unset": {"processing_at": "", "processing_by": ""}})
+            logger.info(f"🎯 [{acc}] skip {uid} (@{doc.get('username')}) score {fresh['score']} < {Config.QUALITY_MIN}")
+            await asyncio.sleep(random.uniform(2, 5))
+            continue
+        await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": fresh})
         # v5.7.1: ALREADY-MEMBER CHECK. 22 Sep: 13 me se 12 "adds" aise users the jo pehle se group me the —
         # Telegram InviteToChannel unpe silently "ok" deta hai (na error, na missing_invitees) → fake count, slot waste.
         try:
@@ -1567,11 +1818,39 @@ if admin_client:
                 await event.reply(f"✅ `{uid}` unblocked ({r.deleted_count})")
             except Exception:
                 await event.reply("usage: `unblock <user_id>`")
+        elif c.startswith("quality"):
+            if len(parts) == 3 and parts[1] == "min" and parts[2].isdigit():
+                Config.QUALITY_MIN = max(0, min(100, int(parts[2])))
+                await db.system_config.update_one({"_id": "config"}, {"$set": {"quality_min": Config.QUALITY_MIN}}, upsert=True)
+                await event.reply(f"✅ quality min = {Config.QUALITY_MIN}")
+            else:
+                base = {"status": "pending", "username": {"$nin": [None, ""]}}
+                tot = await db.scraped_queue.count_documents(base)
+                uns = await db.scraped_queue.count_documents({**base, "score": {"$exists": False}})
+                good = await db.scraped_queue.count_documents({**base, "score": {"$gte": Config.QUALITY_MIN}})
+                hist = {}
+                async for r in db.scraped_queue.aggregate([{"$match": {**base, "score": {"$exists": True}}},
+                                                           {"$bucket": {"groupBy": "$score", "boundaries": [0, 20, 30, 45, 60, 75, 101], "default": "x", "output": {"n": {"$sum": 1}}}}]):
+                    hist[r["_id"]] = r["n"]
+                stats = await refresh_source_stats(force=True)
+                top = sorted(stats.items(), key=lambda kv: -kv[1]["tried"])[:10]
+                # added-today avg score
+                d0 = datetime.now(Config.IST).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+                sc_today = [d.get("score") async for d in db.scraped_queue.find({"status": "added", "added_at": {"$gt": d0}, "score": {"$exists": True}}, {"score": 1})]
+                avg = round(sum(sc_today) / len(sc_today), 1) if sc_today else "-"
+                lines = [f"🎯 *Quality* (min {Config.QUALITY_MIN})",
+                         f"usable {tot} | ✅ good {good} | ❓ unscored {uns} | ⬇️ low {tot - good - uns}",
+                         "hist: " + " ".join(f"{k}:{v}" for k, v in sorted(hist.items(), key=lambda kv: str(kv[0]))),
+                         f"avg score of today's adds: {avg}", "", "*sources* (added/tried · limits):"]
+                for k, d in top:
+                    lines.append(f"  {k[:22]} {d['added']}/{d['tried']} = {int(d['rate'] * 100)}% · lim {d.get('limits', 0)}")
+                await event.reply("\n".join(lines))
         elif c in ("help", "/start"):
             await event.reply("`status` `spamcheck` `events [n]` `pause` `resume` `breaker reset`\n"
                               "`revive <id>` `tier <id> <1-4>` `cap <n>` `pace safe|fast` `complain <id>` `delete <id>` `unlock`\n"
                               "`harvest` `harvest now` `channel add|remove|enable|reset <name>`\n"
-                              "`blocked` `block <uid>` `unblock <uid>`  (DO-NOT-TOUCH list)")
+                              "`blocked` `block <uid>` `unblock <uid>`  (DO-NOT-TOUCH list)\n"
+                              "`quality` `quality min <0-100>`  (v5.9 target scoring)")
 
 
 # ==========================================================
@@ -1615,6 +1894,8 @@ async def delayed_engine_start():
                 logger.error(f"Admin bot: {e}")
         cfg0 = await db.system_config.find_one({"_id": "config"}) or {}
         Config.apply_pace(cfg0.get("pace") or Config.PACE, cfg0.get("cap_override"))
+        if cfg0.get("quality_min") is not None:
+            Config.QUALITY_MIN = int(cfg0["quality_min"])
         logger.info(f"⚙️ pace={Config.PACE} | {Config.ADDS_PER_SESSION}/session | daily {Config.TIER_DAILY} | cap {Config.GLOBAL_MAX_ADDS_PER_DAY}")
         await migrate_legacy_statuses()
         try:
@@ -1673,6 +1954,9 @@ async def health():
         return {"ok": True, "version": VERSION, "states": counts, "adds_24h": await global_adds_today(),
                 "pending": await db.scraped_queue.count_documents({"status": "pending"}),
                 "pending_usable": await db.scraped_queue.count_documents({"status": "pending", "username": {"$nin": [None, ""]}}),
+                "pending_good": await db.scraped_queue.count_documents({"status": "pending", "username": {"$nin": [None, ""]}, "score": {"$gte": Config.QUALITY_MIN}}),
+                "pending_unscored": await db.scraped_queue.count_documents({"status": "pending", "username": {"$nin": [None, ""]}, "score": {"$exists": False}}),
+                "quality_min": Config.QUALITY_MIN,
                 "unusable": await db.scraped_queue.count_documents({"status": "unusable"}),
                 "paused": await is_paused(), "breaker": await breaker_active(), "instance": Config.INSTANCE_ID}
     except Exception as e:
