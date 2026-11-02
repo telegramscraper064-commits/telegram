@@ -82,7 +82,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.9.0-quality"
+VERSION = "5.9.1-quality"
 
 
 class Config:
@@ -246,6 +246,7 @@ class Database:
         self.blocked_users = self.db["blocked_users"]  # DO-NOT-TOUCH list: jis target pe flood/spam aaya, koi account dobara touch nahi karega
         self.errors = self.db["errors"]
         self.agent_state = self.db["agent_state"]
+        self.source_stats = self.db["source_stats"]    # v5.9: per-source success/limits
         await self.client.admin.command("ping")
         logger.info("✅ Connected to MongoDB")
         _h = MongoErrorHandler(); _h.setLevel(logging.WARNING); _h.setFormatter(logging.Formatter("%(message)s")); logging.getLogger().addHandler(_h)
@@ -274,6 +275,8 @@ class Database:
         await idx(self.master_blacklist, [("user_id", ASCENDING)], unique=True)
         await idx(self.master_blacklist, [("added_at", ASCENDING)])
         await idx(self.blocked_users, [("user_id", ASCENDING)], unique=True)
+        await idx(self.source_stats, [("channel", ASCENDING)], unique=True)
+        await idx(self.scraped_queue, [("status", ASCENDING), ("score", DESCENDING), ("_id", ASCENDING)])   # v5.9 quality pick
         await idx(self.harvest_state, [("channel", ASCENDING)], unique=True)
         await idx(self.events, [("t", ASCENDING)], expireAfterSeconds=30 * 86400)
         await idx(self.errors, [("t", ASCENDING)], expireAfterSeconds=7 * 86400)
