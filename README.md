@@ -126,4 +126,5 @@ Engine v5.2+: WARNING+ logs → `db.errors` (TTL 7d), loop heartbeats → `syste
   3. Breaker: clean floods 3→**5**/1h, pause 2h→**1h**.
   4. SAFE cap 45→**60**.
   Manual 13 Nov: Agriversex + VeterinaryWorldVetsLibrary ke 5,305 pending quarantine (`foreign_source_quarantine_13nov`), FAST+cap 90 restore.
+- **v5.9.4 rest (13 Nov)** — clean flood jo JALDI aaye (aaj ke adds tier-limit se 2+ kam) aur din ka pehla ho → sirf `CLEAN_FLOOD_RETRY_HOURS` (3h) rest, phir wapas; dusra clean flood usi din ya 4th/5th add pe → done for today. Fields `clean_flood_day`, `clean_floods_today`. Saath me: Agriversex + VeterinaryWorldVetsLibrary `source_channels` se bhi hataye (22 sources, sab Indian); 7 accounts profile fix (flower DP + professional username); 2 videshi desktop logins (Amsterdam/Washington) terminate.
 - **Flagged numbers ("harsh response")** = number-level, bypass nahi; sirf complaint + wait + clean number. Naya number lene se pehle us phone se @SpamBot `/start` → "Good news" tabhi string banao.

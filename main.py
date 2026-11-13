@@ -82,7 +82,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.9.3-sources"
+VERSION = "5.9.4-rest"
 
 
 class Config:
@@ -163,6 +163,7 @@ class Config:
     BREAKER_WINDOW_SECONDS = 3600
     BREAKER_FLOOD_COUNT = 2
     BREAKER_CLEAN_COUNT = 5                 # v5.9.3: clean-verdict floods needed to trip (1h pause)
+    CLEAN_FLOOD_RETRY_HOURS = float(os.getenv("CLEAN_FLOOD_RETRY_HOURS", "3"))   # v5.9.4: pehla early clean flood → itne ghante rest, phir retry
     BREAKER_PAUSE_HOURS = 12
     HEALTH_CHECK_HOURS = 12
 
@@ -704,11 +705,25 @@ async def apply_verdict(account_id: str, info: dict, context: str) -> str:
             await notify_admin(f"✅ `{account_id}` clear ho gaya ({prev} → probation, 2 adds/din for {Config.PROBATION_DAYS} din)")
             return STATE_PROBATION
         if context.startswith("flood"):
-            # clean account pe flood = group-level per-inviter throttle. v5.8.3: aaj ke liye DONE —
-            # 3h baad retry karne se phir wahi throttle aata tha (24 Oct: Niki 2 ne 3 baar khaya), isliye agle window tak rest.
+            # clean account pe flood = group per-inviter throttle YA kharab target. v5.8.3: agle window tak rest.
+            # v5.9.4 (user: "resting itna zyada na lage, 50+/din chahiye"): agar throttle JALDI aayi (account ke aaj ke adds
+            #   tier-limit se 2+ kam) aur aaj ka PEHLA clean flood hai → sirf CLEAN_FLOOD_RETRY_HOURS rest, phir wapas kaam pe.
+            #   Dusra clean flood usi din, ya 4th/5th add pe throttle (= asli group limit) → done for today (24 Oct Niki 2 wala sabak).
+            day = ist_day_start_ts()
+            n_today = int(a.get("clean_floods_today") or 0) if float(a.get("clean_flood_day") or 0) >= day else 0
+            n_today += 1
+            daily_lim = Config.TIER_DAILY.get(int(a.get("tier") or 2), 2)
+            early = int(a.get("daily_adds") or 0) <= daily_lim - 2
+            if n_today == 1 and early:
+                until = now_ts() + Config.CLEAN_FLOOD_RETRY_HOURS * 3600
+                if not in_active_hours_at(until):
+                    until = next_window_start_ts()
+                await set_state(account_id, STATE_RESTING, f"clean flood #{n_today} (early, {a.get('daily_adds', 0)}/{daily_lim}) — retry in {Config.CLEAN_FLOOD_RETRY_HOURS}h",
+                                rest_until=until, clean_flood_day=day, clean_floods_today=n_today, **base)
+                return STATE_RESTING
             until = next_window_start_ts()
-            await set_state(account_id, STATE_RESTING, "group throttle (SpamBot: clean) — done for today",
-                            rest_until=until, **base)
+            await set_state(account_id, STATE_RESTING, f"group throttle (SpamBot: clean) — done for today (clean flood #{n_today})",
+                            rest_until=until, clean_flood_day=day, clean_floods_today=n_today, **base)
             return STATE_RESTING
         await db.accounts_pool.update_one({"account_id": account_id}, {"$set": base})
         return prev or STATE_ACTIVE
@@ -886,6 +901,16 @@ def in_active_hours() -> bool:
         return True
     h = datetime.now(Config.IST).hour
     return s <= h < e if s < e else (h >= s or h < e)
+
+
+def in_active_hours_at(ts: float) -> bool:
+    """v5.9.4: kya epoch `ts` active window (ACTIVE_HOURS_IST) ke andar hai (end se 30 min pehle tak)."""
+    try:
+        s, e = (int(x) for x in Config.ACTIVE_HOURS_IST.split("-"))
+    except Exception:
+        s, e = 8, 23
+    h = datetime.fromtimestamp(ts, Config.IST)
+    return s <= h.hour < e and not (h.hour == e - 1 and h.minute >= 30)
 
 
 def next_window_start_ts(jitter_max: int = 3600) -> float:
