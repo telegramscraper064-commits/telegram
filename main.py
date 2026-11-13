@@ -82,7 +82,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.9.2-quality"
+VERSION = "5.9.3-sources"
 
 
 class Config:
@@ -111,7 +111,7 @@ class Config:
     # aur 20 Sep Shi REAL limited. Ab har tier max 5/din, session 2 adds, din me 3 sessions (2+2+1) spread.
     PACE_PROFILES = {
         "safe": dict(ADDS_PER_SESSION=2, IN_SESSION_GAP=(150, 200), SAME_ACCOUNT_MIN_GAP=90 * 60,
-                     TIER_DAILY={1: 2, 2: 4, 3: 5, 4: 5}, TIER_BATCH={1: 1, 2: 2, 3: 2, 4: 2}, GLOBAL_CAP=45),
+                     TIER_DAILY={1: 2, 2: 4, 3: 5, 4: 5}, TIER_BATCH={1: 1, 2: 2, 3: 2, 4: 2}, GLOBAL_CAP=60),
         "fast": dict(ADDS_PER_SESSION=2, IN_SESSION_GAP=(120, 180), SAME_ACCOUNT_MIN_GAP=150 * 60,
                      TIER_DAILY={1: 3, 2: 5, 3: 5, 4: 5}, TIER_BATCH={1: 1, 2: 2, 3: 2, 4: 2}, GLOBAL_CAP=60),
     }
@@ -146,6 +146,10 @@ class Config:
     GROUP_THROTTLE_REST_HOURS = 3
     # v5.9 target quality scoring: score < QUALITY_MIN → 'low_quality' (peeche; queue khali ho tabhi uthte hain)
     QUALITY_MIN = int(os.getenv("QUALITY_MIN", "30"))
+    # v5.9.3 source quarantine thresholds (Agriversex: 18% success, 25 floods/38 tried → PeerFlood magnet)
+    SOURCE_MIN_RATE = float(os.getenv("SOURCE_MIN_RATE", "0.35"))
+    SOURCE_FLOOD_MIN = int(os.getenv("SOURCE_FLOOD_MIN", "5"))
+    SOURCE_MAX_FLOOD_RATE = float(os.getenv("SOURCE_MAX_FLOOD_RATE", "0.20"))
     SCORER_PER_ROUND = int(os.getenv("SCORER_PER_ROUND", "1500"))        # harvester round me kitne purane docs score karein
     UNKNOWN_FLOOD_REST_HOURS = 24
     FLAGGED_RECHECK_HOURS = 24
@@ -158,6 +162,7 @@ class Config:
     LIMITED_BUFFER_HOURS = 2
     BREAKER_WINDOW_SECONDS = 3600
     BREAKER_FLOOD_COUNT = 2
+    BREAKER_CLEAN_COUNT = 5                 # v5.9.3: clean-verdict floods needed to trip (1h pause)
     BREAKER_PAUSE_HOURS = 12
     HEALTH_CHECK_HOURS = 12
 
@@ -754,11 +759,13 @@ async def record_flood_for_breaker(account_id: str, verdict: str):
     await db.system_config.update_one({"_id": "config"}, {"$set": {"flood_events": recent[-50:]}})
     # breaker sirf REAL account trouble pe (SpamBot != ok). Clean-verdict flood = group throttle → account 6h rest, baaki chalte rahen.
     real = [e for e in recent if e.get("v") != "ok"]
-    if len(real) < Config.BREAKER_FLOOD_COUNT and len(recent) >= 3:
-        real = recent  # 3+ floods in 1h even if all "clean" → group is throttling hard → pause anyway
+    # v5.9.3: clean (SpamBot ok) floods = group throttle ya kharab target — account ko koi khatra nahi, isliye breaker
+    #         tabhi jab 5+ clean floods/1h (pehle 3 → 2h pause; 11 Nov ko 4×2h = 8h bekaar gaye jab asli wajah Agriversex targets the).
+    if len(real) < Config.BREAKER_FLOOD_COUNT and len(recent) >= Config.BREAKER_CLEAN_COUNT:
+        real = recent
     if len(real) >= Config.BREAKER_FLOOD_COUNT and float(cfg.get("breaker_until") or 0) < now_ts():
         all_clean = all(e.get("v") == "ok" for e in real)
-        hours = 2 if all_clean else Config.BREAKER_PAUSE_HOURS   # group throttle → 2h; account trouble → 12h
+        hours = 1 if all_clean else Config.BREAKER_PAUSE_HOURS   # group throttle → 1h (v5.9.3); account trouble → 12h
         until = now_ts() + hours * 3600
         await db.system_config.update_one({"_id": "config"}, {"$set": {"breaker_until": until}})
         logger.error(f"🔌 BREAKER: {len(real)} floods/{Config.BREAKER_WINDOW_SECONDS // 60}min ({'group throttle' if all_clean else 'account trouble'}) → injector paused till {ist(until)}")
@@ -964,7 +971,8 @@ def status_label(u) -> tuple[str, float | None]:
 
 def quality_score(uid: int, username: str | None, name: str | None, *, status: str = "unknown", last_online: float | None = None,
                   has_photo: bool | None = None, premium: bool = False, bad: bool = False,
-                  last_msg_at: float | None = None, msg_count: int = 0, source: str | None = None) -> tuple[int, dict]:
+                  last_msg_at: float | None = None, msg_count: int = 0, source: str | None = None,
+                  throttle_hits: int = 0) -> tuple[int, dict]:
     """Pure function — returns (score 0..100, parts)."""
     if bad:
         return 0, {"bad": -100}
@@ -994,6 +1002,10 @@ def quality_score(uid: int, username: str | None, name: str | None, *, status: s
     if len(_EMOJI_RE.findall(name or "")) >= 2: parts["emoji"] = -10
     if _FOREIGN_RE.search(name or ""): parts["foreign"] = -15
     if username and re.search(r"\d{4,}$", username): parts["digits"] = -5
+    # v5.9.3: target pe pehle flood aa chuka (group throttle / kharab target) → neeche; 2 din baad score 90 ke saath top pe
+    #         wapas aana = wahi target dusre account pe phir flood (13 Nov: 4 "magnets" sab purane throttle-requeues the)
+    if throttle_hits:
+        parts["throttled"] = -30 * int(throttle_hits)
     # source track record
     st = _SOURCE_STATS["data"].get(_channel_key(source)) if source else None
     if st:
@@ -1001,6 +1013,9 @@ def quality_score(uid: int, username: str | None, name: str | None, *, status: s
             parts["src"] = max(-10, min(10, int((st["rate"] - 0.5) * 40)))
         if st.get("limits"):
             parts["src_lim"] = -min(20, 10 * int(st["limits"]))
+        if st.get("bad"):
+            # v5.9.3: source hi kharab (success <35% ya flood-rate ≥20%, e.g. Agriversex = Indonesian users → PeerFlood) → quality se bahar
+            parts["src_bad"] = -60
     return max(0, min(100, sum(parts.values()))), parts
 
 
@@ -1013,9 +1028,10 @@ def user_signals(u: User) -> dict:
             "bad": bool(getattr(u, "bot", False) or getattr(u, "deleted", False) or getattr(u, "scam", False) or getattr(u, "fake", False))}
 
 
-def score_doc_fields(u: User | None, uid: int, username, name, source, last_msg_at=None, msg_count=0) -> dict:
+def score_doc_fields(u: User | None, uid: int, username, name, source, last_msg_at=None, msg_count=0, throttle_hits=0) -> dict:
     sig = user_signals(u) if u is not None else {}
-    sc, parts = quality_score(uid, username, name, last_msg_at=last_msg_at, msg_count=msg_count, source=source, **sig)
+    sc, parts = quality_score(uid, username, name, last_msg_at=last_msg_at, msg_count=msg_count, source=source,
+                              throttle_hits=int(throttle_hits or 0), **sig)
     out = {"score": sc, "score_parts": parts, "scored_at": now_ts()}
     if u is not None:
         out.update({"tg_status": sig["status"], "last_online": sig["last_online"], "has_photo": sig["has_photo"], "premium": sig["premium"]})
@@ -1040,15 +1056,50 @@ async def refresh_source_stats(force: bool = False):
             d["tried"] += r["n"]
             if r["_id"]["st"] == "added":
                 d["added"] += r["n"]
+        # v5.9.3: floods per source (requeued ya blocked targets jin pe flood aaya) — PeerFlood-magnet sources pakadne ke liye
+        async for r in db.scraped_queue.aggregate([{"$match": {"last_flood_at": {"$exists": True}}},
+                                                   {"$group": {"_id": "$source_channel", "n": {"$sum": 1}}}]):
+            data.setdefault(_channel_key(r["_id"] or "?"), {"tried": 0, "added": 0, "limits": 0})["floods"] = r["n"]
         async for r in db.source_stats.find({}):
-            data.setdefault(r["channel"], {"tried": 0, "added": 0, "limits": 0})["limits"] = int(r.get("limits") or 0)
+            d = data.setdefault(r["channel"], {"tried": 0, "added": 0, "limits": 0})
+            d["limits"] = int(r.get("limits") or 0)
+            d["manual_ok"] = bool(r.get("manual_ok"))
+            d["quarantined_at"] = r.get("quarantined_at")
+        newly_bad = []
         for k, d in data.items():
             d["rate"] = d["added"] / d["tried"] if d["tried"] else 0.5
-            await db.source_stats.update_one({"channel": k}, {"$set": {"tried": d["tried"], "added": d["added"], "rate": round(d["rate"], 3), "updated": now_ts()}}, upsert=True)
+            fl = int(d.get("floods") or 0)
+            d["flood_rate"] = fl / (d["tried"] + fl) if (d["tried"] + fl) else 0.0
+            d["bad"] = (not d.get("manual_ok")) and ((d["tried"] >= 20 and d["rate"] < Config.SOURCE_MIN_RATE) or
+                                                     (fl >= Config.SOURCE_FLOOD_MIN and d["flood_rate"] >= Config.SOURCE_MAX_FLOOD_RATE))
+            await db.source_stats.update_one({"channel": k}, {"$set": {"tried": d["tried"], "added": d["added"], "rate": round(d["rate"], 3),
+                                                                      "floods": fl, "flood_rate": round(d["flood_rate"], 3), "bad": d["bad"], "updated": now_ts()}}, upsert=True)
+            if d["bad"] and not d.get("quarantined_at"):
+                newly_bad.append(k)
+        if newly_bad:
+            await quarantine_sources(newly_bad, data)
     except Exception as e:
         logger.warning(f"source_stats: {type(e).__name__}: {e}")
     _SOURCE_STATS.update({"at": now_ts(), "data": data})
     return data
+
+
+async def quarantine_sources(keys: list[str], data: dict):
+    """v5.9.3: kharab source → uske pending targets 'unusable' (reason bad_source_auto), harvest disabled, admin ko ek baar message.
+    Idempotent + multi-instance safe (quarantined_at guard; update_many). Wapas lane ke liye: `channel ok <name>`."""
+    raw = [s for s in await db.scraped_queue.distinct("source_channel", {"status": "pending"}) if s and _channel_key(s) in keys]
+    n = 0
+    if raw:
+        r = await db.scraped_queue.update_many({"status": "pending", "source_channel": {"$in": raw}},
+                                               {"$set": {"status": "unusable", "reason": "bad_source_auto", "quarantined_at": now_ts()}})
+        n = r.modified_count
+    for k in keys:
+        await db.source_stats.update_one({"channel": k}, {"$set": {"quarantined_at": now_ts()}}, upsert=True)
+        await db.harvest_state.update_one({"channel": k}, {"$set": {"disabled": True, "last_error": "auto: bad source (rate/flood)"}})
+    lines = [f"• `{k}` success {int(data[k]['rate'] * 100)}% ({data[k]['added']}/{data[k]['tried']}), floods {data[k].get('floods', 0)} ({int(data[k]['flood_rate'] * 100)}%)" for k in keys]
+    logger.warning(f"🧪 source quarantine: {keys} → {n} targets unusable")
+    await log_event("source_quarantine", "system", note=f"{keys} → {n} unusable")
+    await notify_admin("🧪 *Source quarantine* (v5.9.3)\n" + "\n".join(lines) + f"\n→ {n} pending targets hataye, harvest band.\nGalat laga to: `channel ok <name>`")
 
 
 async def attribute_limit_to_sources(account_id: str):
@@ -1552,7 +1603,8 @@ async def inject_session(client: TelegramClient, acc: str, account: dict) -> tup
             await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {"status": "invalid", "reason": "unresolvable"}})
             continue
         # v5.9 JIT re-score: abhi-abhi resolve hua user = taaza last-seen. Low → skip (low_quality), slot kisi behtar ko.
-        fresh = score_doc_fields(user, uid, doc.get("username"), doc.get("name"), doc.get("source_channel"), doc.get("last_msg_at"), doc.get("msg_count") or 0)
+        fresh = score_doc_fields(user, uid, doc.get("username"), doc.get("name"), doc.get("source_channel"), doc.get("last_msg_at"), doc.get("msg_count") or 0,
+                                 doc.get("throttle_hits") or 0)
         fresh["score_src"] = "jit"
         if fresh["score"] < Config.QUALITY_MIN and lane != "low" and low_skips < 6:
             low_skips += 1
@@ -1609,7 +1661,7 @@ async def inject_session(client: TelegramClient, acc: str, account: dict) -> tup
             if verdict == "ok" and not prior:
                 await db.scraped_queue.update_one({"_id": doc["_id"]}, {
                     "$set": {"status": "pending", "last_flood_at": now_ts(), "not_before": now_ts() + 2 * 86400},
-                    "$inc": {"throttle_hits": 1}, "$unset": {"processing_at": "", "processing_by": ""}})
+                    "$inc": {"throttle_hits": 1, "score": -30}, "$unset": {"processing_at": "", "processing_by": ""}})   # v5.9.3: score −30 → top pe wapas nahi
                 await log_event("requeue", acc, user_id=uid, code=code, note="group throttle (SpamBot clean) — target not blocked")
                 logger.info(f"↩️ {uid} (@{doc.get('username')}) requeued (not_before +2d) — group throttle, account clean")
             else:
@@ -1848,6 +1900,23 @@ if admin_client:
                 await db.harvest_state.update_one({"channel": key}, {"$set": {"disabled": False, "fail_count": 0}})
             elif act == "reset":
                 await db.harvest_state.update_one({"channel": key}, {"$set": {"last_msg_id": 0, "disabled": False, "fail_count": 0}})
+            elif act == "ok":
+                # v5.9.3: source quarantine galat laga → wapas (pending restore, bad flag off, harvest on, dobara auto-quarantine nahi)
+                raw = [x for x in await db.scraped_queue.distinct("source_channel", {"status": "unusable"}) if x and _channel_key(x) == key]
+                r = await db.scraped_queue.update_many({"status": "unusable", "source_channel": {"$in": raw}, "reason": {"$in": ["bad_source_auto", "foreign_source_quarantine_13nov"]}},
+                                                       {"$set": {"status": "pending"}, "$unset": {"reason": "", "quarantined_at": ""}})
+                await db.source_stats.update_one({"channel": key}, {"$set": {"manual_ok": True, "bad": False}, "$unset": {"quarantined_at": ""}}, upsert=True)
+                await db.harvest_state.update_one({"channel": key}, {"$set": {"disabled": False, "fail_count": 0}})
+                _SOURCE_STATS["at"] = 0
+                await event.reply(f"✅ channel {key} restored: {r.modified_count} targets wapas pending")
+                return
+            elif act == "bad":
+                # v5.9.3: manual quarantine
+                await refresh_source_stats(force=True)
+                d = _SOURCE_STATS["data"].setdefault(key, {"tried": 0, "added": 0, "limits": 0, "rate": 0.0, "flood_rate": 0.0})
+                await db.source_stats.update_one({"channel": key}, {"$set": {"bad": True, "manual_ok": False}, "$unset": {"quarantined_at": ""}}, upsert=True)
+                await quarantine_sources([key], {key: d})
+                return
             await event.reply(f"✅ channel {act} {key}")
         elif c in ("blocked", "blocklist"):
             n = await db.blocked_users.count_documents({})
@@ -1896,12 +1965,12 @@ if admin_client:
                          "hist: " + " ".join(f"{k}:{v}" for k, v in sorted(hist.items(), key=lambda kv: str(kv[0]))),
                          f"avg score of today's adds: {avg}", "", "*sources* (added/tried · limits):"]
                 for k, d in top:
-                    lines.append(f"  {k[:22]} {d['added']}/{d['tried']} = {int(d['rate'] * 100)}% · lim {d.get('limits', 0)}")
+                    lines.append(f"  {'🧪' if d.get('bad') else '•'} {k[:22]} {d['added']}/{d['tried']} = {int(d['rate'] * 100)}% · fl {d.get('floods', 0)} · lim {d.get('limits', 0)}")
                 await event.reply("\n".join(lines))
         elif c in ("help", "/start"):
             await event.reply("`status` `spamcheck` `events [n]` `pause` `resume` `breaker reset`\n"
                               "`revive <id>` `tier <id> <1-4>` `cap <n>` `pace safe|fast` `complain <id>` `delete <id>` `unlock`\n"
-                              "`harvest` `harvest now` `channel add|remove|enable|reset <name>`\n"
+                              "`harvest` `harvest now` `channel add|remove|enable|reset|bad|ok <name>`  (bad/ok = source quarantine v5.9.3)\n"
                               "`blocked` `block <uid>` `unblock <uid>`  (DO-NOT-TOUCH list)\n"
                               "`quality` `quality min <0-100>`  (v5.9 target scoring)")
 

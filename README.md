@@ -63,10 +63,10 @@ Build `pip install -r requirements.txt` · Start `uvicorn main:app --host 0.0.0.
 ### Pace profiles (`system_config.pace`, bot `pace safe|fast`, `cap <n>`)
 | | adds/session | in-session gap | same-account gap | T1/T2/T3/T4 per din | global cap |
 |---|---|---|---|---|---|
-| safe | 2 | 150–200 s | 90 min | 2/4/5/5 | 45 |
+| safe | 2 | 150–200 s | 90 min | 2/4/5/5 | 60 (v5.9.3; pehle 45) |
 | fast | 2 | 120–180 s | 150 min | 3/5/5/5 | 60 (`cap_override` se badla — abhi **90**) |
 
-Account switch gap 4–7 min · Active hours 08–23 IST · Breaker: 2 real floods ya 3 koi bhi /1h → 2h/12h pause.
+Account switch gap 4–7 min · Active hours 08–23 IST · Breaker (v5.9.3): 2 real floods /1h → 12h pause; clean (SpamBot ok) floods sirf 5+/1h → 1h pause.
 ⚠️ Bot `pace <x>` `cap_override` hata deta hai → `pace fast` ke **baad** `cap 90` dobara bhejo. (Agents 1.5.2+ auto SAFE/FAST me cap yaad rakhta hai.)
 
 ---
@@ -89,7 +89,7 @@ Account switch gap 4–7 min · Active hours 08–23 IST · Breaker: 2 real floo
 Limited/flagged account ke liye SpamBot complaint khud file karta hai, insaan jaisa: anchor `advocate.flagged_at`, 09–22 IST, buttons click, personal wording, max 3 attempts, 5 din gap. Report-type limit → `NOT_APPEALABLE`, dobara try nahi. Bot `complain <id>`.
 
 ## 6. Admin bot commands
-`status` · `spamcheck` · `events` · `pause` / `resume` · `breaker reset` · `revive <id>` · `tier <id> <1-4>` · `cap <n>` · `pace safe|fast` · `complain <id>` · `delete <id>` · `unlock` · `harvest` · `channel add|remove|enable|reset <name>` · `blocked` · `block <id>` / `unblock <id>` · `help`
+`status` · `spamcheck` · `events` · `pause` / `resume` · `breaker reset` · `revive <id>` · `tier <id> <1-4>` · `cap <n>` · `pace safe|fast` · `complain <id>` · `delete <id>` · `unlock` · `harvest` · `channel add|remove|enable|reset|bad|ok <name>` · `quality` · `quality min <n>` · `blocked` · `block <id>` / `unblock <id>` · `help`
 
 ## 7. AI Agents Supervisor (`agents.py` v1.5.3, hourly)
 | Agent | Kaam |
@@ -115,3 +115,15 @@ Engine v5.2+: WARNING+ logs → `db.errors` (TTL 7d), loop heartbeats → `syste
 - 16 accounts (Oct 2026), ~60/din FAST pe; 11 Oct 58 → 16 Oct 63 (record). Group 2,235 (04 Oct) → 2,869 (17 Oct)
 - Limits ka sach: ~75% user-report type (appeal nahi), baaki group throttle/number flag. IP/fingerprint ban: 0 case
 - Growth = accounts × 5/din. Zyada adds ke liye zyada accounts, gap kam karne se nahi.
+
+## 10. Changelog (recent)
+- **v5.8.2/5.8.3** — group per-inviter throttle (5th add, SpamBot clean) → account "done for today" rest, target requeue `not_before +2d` (block nahi); repeat target → block (magnet).
+- **v5.9.0–5.9.2 quality** — target score 0–100 (`quality_score`: last-seen, activity, photo, age, name/username, source track record), pick = score desc ≥ `QUALITY_MIN`(30) → unscored → low; JIT re-score on resolve; `bulk_scorer_tick` (idle top-scraper, 100/call, 20 min); `source_stats` (rate + limit attribution); bot `quality`, `quality min <n>`; index `quality_pick`.
+- **agents 1.5.4** — governor: clean-throttle breaker ≠ downgrade; cap_override yaad; `since_fast` window.
+- **v5.9.3 sources (13 Nov)** — 10–13 Nov ke 38 floods me 34 do *videshi* sources (Agriversex = Indonesian users, VeterinaryWorldVetsLibrary = Egypt vets) ke targets the; Indian group me unpe PeerFlood aata hai, SpamBot clean → engine ise "group throttle" samajhta tha → account done-for-today + target 2 din baad score 90 ke saath top pe wapas → dusre account pe phir flood = "magnet" (real flood) → breaker → governor SAFE. Fix:
+  1. `source_stats` me per-source `floods`/`flood_rate` + `bad` flag (success <35% @ ≥20 tried, ya flood-rate ≥20% @ ≥5 floods) → score `src_bad −60` + **auto-quarantine** (`quarantine_sources`: pending → `unusable` reason `bad_source_auto`, harvest disabled, admin alert). Bot `channel bad <name>` / `channel ok <name>` (restore + `manual_ok`).
+  2. Throttle-requeue pe score `−30` aur `throttle_hits` scoring me (`throttled −30/hit`) → wapas top pe nahi aata.
+  3. Breaker: clean floods 3→**5**/1h, pause 2h→**1h**.
+  4. SAFE cap 45→**60**.
+  Manual 13 Nov: Agriversex + VeterinaryWorldVetsLibrary ke 5,305 pending quarantine (`foreign_source_quarantine_13nov`), FAST+cap 90 restore.
+- **Flagged numbers ("harsh response")** = number-level, bypass nahi; sirf complaint + wait + clean number. Naya number lene se pehle us phone se @SpamBot `/start` → "Good news" tabhi string banao.
