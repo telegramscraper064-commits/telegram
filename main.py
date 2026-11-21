@@ -82,7 +82,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.9.4-rest"
+VERSION = "5.10.0-mix"
 
 
 class Config:
@@ -140,7 +140,14 @@ class Config:
         cls.TIER_BATCH = dict(prof["TIER_BATCH"])
         cls.GLOBAL_MAX_ADDS_PER_DAY = cap_override if cap_override else prof["GLOBAL_CAP"]
     TIER_UP_DAYS = 7
-    PROBATION_DAYS = 3
+    PROBATION_DAYS = int(os.getenv("PROBATION_DAYS", "2"))     # v5.10: 3 → 2
+    # v5.10 "member-count first": target mix per pick — active(online/recently) : week : month(+offline 7-30d), percent.
+    #   Jo add hote waqt dekhta hi nahi wo na report karta hai na nikalta hai (21 Nov: 80% adds 'recently' walon ke,
+    #   left 28%, ~3 report-limit/hafta). Kam-active log = member count badhe, limits ghaten.
+    ACTIVE_MIX = tuple(int(x) for x in os.getenv("ACTIVE_MIX", "20,50,30").split(","))
+    # v5.10 recovery: limit clear hone pe tier wahi (limit pe pehle hi -1 ho chuka) — T1 reset sirf flagged/repeat-offender
+    #   (2+ limits in REPEAT_WINDOW_DAYS). Pehle: har clear → T1 + 3 din probation → T4 wapas 3 hafte = ~10 adds/din loss.
+    REPEAT_WINDOW_DAYS = 30
 
     # ---- flood / limit handling ----
     GROUP_THROTTLE_REST_HOURS = 3
@@ -683,6 +690,9 @@ async def apply_verdict(account_id: str, info: dict, context: str) -> str:
         await set_state(account_id, STATE_LIMITED, f"{context}; till {ist(until)}", limited_until=until,
                         strikes=strikes, tier=tier, clean_since=0, **base)
         if not already:
+            # v5.10: repeat-offender window ke liye timestamps
+            await db.accounts_pool.update_one({"account_id": account_id}, {"$push": {"limit_times": {"$each": [now_ts()], "$slice": -10}},
+                                                                            "$set": {"tier_before_limit": a.get("tier", 2)}})
             await attribute_limit_to_sources(account_id)   # v5.9
             await notify_admin(f"⛔ `{account_id}` LIMITED till *{ist(until)} IST* (strike #{strikes}, tier→{tier})\n{context}")
         return STATE_LIMITED
@@ -697,12 +707,17 @@ async def apply_verdict(account_id: str, info: dict, context: str) -> str:
     if v == "ok":
         prev = a.get("state")
         if prev in (STATE_LIMITED, STATE_FLAGGED):
-            # wapas aaya -> probation, tier 1
-            await set_state(account_id, STATE_PROBATION, f"cleared after {prev}", tier=1, limited_until=0,
+            # v5.10 fast recovery: limited → tier wahi rakho (limit pe -1 ho chuka: T4→T3), short probation;
+            #   flagged ya 30 din me 2+ limits (repeat offender) → T1.
+            recent = [t for t in (a.get("limit_times") or []) if t > now_ts() - Config.REPEAT_WINDOW_DAYS * 86400]
+            repeat = len(recent) >= 2
+            tier = 1 if (prev == STATE_FLAGGED or repeat) else max(1, int(a.get("tier") or 1))
+            why = "flagged" if prev == STATE_FLAGGED else f"{len(recent)} limits/{Config.REPEAT_WINDOW_DAYS}d" if repeat else "fast recovery"
+            await set_state(account_id, STATE_PROBATION, f"cleared after {prev} ({why})", tier=tier, limited_until=0,
                             probation_until=now_ts() + Config.PROBATION_DAYS * 86400, clean_since=now_ts(),
                             rest_until=0, daily_adds=0, **base)
             await db.accounts_pool.update_one({"account_id": account_id}, {"$unset": {"advocate.flagged_at": "", "advocate.first_due": "", "advocate.not_appealable_until": ""}})
-            await notify_admin(f"✅ `{account_id}` clear ho gaya ({prev} → probation, 2 adds/din for {Config.PROBATION_DAYS} din)")
+            await notify_admin(f"✅ `{account_id}` clear ho gaya ({prev} → probation T{tier}, {why}, {Config.PROBATION_DAYS} din)")
             return STATE_PROBATION
         if context.startswith("flood"):
             # clean account pe flood = group per-inviter throttle YA kharab target. v5.8.3: agle window tak rest.
@@ -1003,12 +1018,14 @@ def quality_score(uid: int, username: str | None, name: str | None, *, status: s
         return 0, {"bad": -100}
     parts: dict[str, int] = {"base": 40}
     # last seen
-    if status in ("online", "recently"): parts["seen"] = 30
-    elif status == "week": parts["seen"] = 15
-    elif status == "month": parts["seen"] = 0
+    # v5.10: active-bonus ulta — jo abhi online/recently hai wo add dekhte hi report/left karta hai; week/month wale
+    #        zinda bhi hain aur chup bhi. (pehle recently 30 / week 15 / month 0)
+    if status in ("online", "recently"): parts["seen"] = 5
+    elif status == "week": parts["seen"] = 25
+    elif status == "month": parts["seen"] = 20
     elif status == "offline":
         days = (now_ts() - last_online) / 86400 if last_online else 999
-        parts["seen"] = 20 if days < 3 else 12 if days < 7 else 0 if days < 30 else -20
+        parts["seen"] = 5 if days < 3 else 25 if days < 7 else 18 if days < 30 else -20
     elif status == "empty": parts["seen"] = -15
     else: parts["seen"] = -5      # unknown/hidden
     # activity in source group
@@ -1146,10 +1163,31 @@ async def attribute_limit_to_sources(account_id: str):
         logger.warning(f"attribute_limit: {type(e).__name__}: {e}")
 
 
+_MIX_BUCKETS = (("active", ("online", "recently")), ("week", ("week",)), ("month", ("month", "offline")))
+
+
+def pick_mix_bucket() -> tuple[str, tuple]:
+    """v5.10: ACTIVE_MIX (e.g. 20,50,30) ke hisaab se random bucket — har add ke liye alag draw, isliye koi account
+    lagataar sirf active walon ko nahi uthata."""
+    w = list(Config.ACTIVE_MIX) + [0, 0, 0]
+    r = random.uniform(0, max(1, sum(w[:3])))
+    acc = 0
+    for (name, statuses), wt in zip(_MIX_BUCKETS, w):
+        acc += wt
+        if r <= acc and wt > 0:
+            return name, statuses
+    return _MIX_BUCKETS[0]
+
+
 async def pick_target(acc: str):
-    """Queue pick with quality: good scored → unscored (oldest) → low (sirf jab kuch aur na ho)."""
+    """Queue pick with quality: mix-bucket scored → any scored → unscored (oldest) → low (sirf jab kuch aur na ho)."""
     base = {"status": "pending", "username": {"$nin": [None, ""]}, "not_before": {"$not": {"$gt": now_ts()}}}
     upd = {"$set": {"status": "processing", "processing_at": now_ts(), "processing_by": acc}}
+    bucket, statuses = pick_mix_bucket()
+    doc = await db.scraped_queue.find_one_and_update({**base, "score": {"$gte": Config.QUALITY_MIN}, "tg_status": {"$in": list(statuses)}}, upd,
+                                                     sort=[("score", DESCENDING), ("_id", ASCENDING)])
+    if doc:
+        return doc, f"mix:{bucket}"
     doc = await db.scraped_queue.find_one_and_update({**base, "score": {"$gte": Config.QUALITY_MIN}}, upd, sort=[("score", DESCENDING), ("_id", ASCENDING)])
     if doc:
         return doc, "scored"
@@ -1965,6 +2003,24 @@ if admin_client:
                 await event.reply(f"✅ `{uid}` unblocked ({r.deleted_count})")
             except Exception:
                 await event.reply("usage: `unblock <user_id>`")
+        elif c.startswith("mix"):
+            # v5.10: `mix` → current + pending supply per bucket; `mix 20,50,30` → set active:week:month percent
+            if len(parts) == 2 and re.fullmatch(r"\d{1,3},\d{1,3},\d{1,3}", parts[1]):
+                Config.ACTIVE_MIX = tuple(int(x) for x in parts[1].split(","))
+                await db.system_config.update_one({"_id": "config"}, {"$set": {"active_mix": list(Config.ACTIVE_MIX)}}, upsert=True)
+                await event.reply(f"✅ mix active:week:month = {Config.ACTIVE_MIX}")
+            else:
+                base = {"status": "pending", "username": {"$nin": [None, ""]}, "score": {"$gte": Config.QUALITY_MIN}}
+                lines = [f"🎛 *Mix* active:week:month = {Config.ACTIVE_MIX} (pending good per bucket)"]
+                for name, sts in _MIX_BUCKETS:
+                    lines.append(f"• {name}: {await db.scraped_queue.count_documents({**base, 'tg_status': {'$in': list(sts)}})}")
+                since = ist_day_start_ts() - 6 * 86400
+                ids = [d["user_id"] async for d in db.master_blacklist.find({"added_at": {"$gt": since}, "added_by": {"$ne": "already_member"}}, {"user_id": 1})]
+                got: dict = {}
+                async for r in db.scraped_queue.aggregate([{"$match": {"user_id": {"$in": ids}}}, {"$group": {"_id": "$tg_status", "n": {"$sum": 1}}}]):
+                    got[r["_id"]] = r["n"]
+                lines.append("7 din ke adds: " + ", ".join(f"{k or '?'} {v}" for k, v in sorted(got.items(), key=lambda x: -x[1])))
+                await event.reply("\n".join(lines))
         elif c.startswith("quality"):
             if len(parts) == 3 and parts[1] == "min" and parts[2].isdigit():
                 Config.QUALITY_MIN = max(0, min(100, int(parts[2])))
@@ -1997,7 +2053,8 @@ if admin_client:
                               "`revive <id>` `tier <id> <1-4>` `cap <n>` `pace safe|fast` `complain <id>` `delete <id>` `unlock`\n"
                               "`harvest` `harvest now` `channel add|remove|enable|reset|bad|ok <name>`  (bad/ok = source quarantine v5.9.3)\n"
                               "`blocked` `block <uid>` `unblock <uid>`  (DO-NOT-TOUCH list)\n"
-                              "`quality` `quality min <0-100>`  (v5.9 target scoring)")
+                              "`quality` `quality min <0-100>`  (v5.9 target scoring)\n"
+                              "`mix` `mix 20,50,30`  (v5.10 active:week:month target mix)")
 
 
 # ==========================================================
@@ -2043,6 +2100,8 @@ async def delayed_engine_start():
         Config.apply_pace(cfg0.get("pace") or Config.PACE, cfg0.get("cap_override"))
         if cfg0.get("quality_min") is not None:
             Config.QUALITY_MIN = int(cfg0["quality_min"])
+        if cfg0.get("active_mix"):
+            Config.ACTIVE_MIX = tuple(int(x) for x in cfg0["active_mix"])
         logger.info(f"⚙️ pace={Config.PACE} | {Config.ADDS_PER_SESSION}/session | daily {Config.TIER_DAILY} | cap {Config.GLOBAL_MAX_ADDS_PER_DAY}")
         await migrate_legacy_statuses()
         try:
@@ -2104,6 +2163,7 @@ async def health():
                 "pending_good": await db.scraped_queue.count_documents({"status": "pending", "username": {"$nin": [None, ""]}, "score": {"$gte": Config.QUALITY_MIN}}),
                 "pending_unscored": await db.scraped_queue.count_documents({"status": "pending", "username": {"$nin": [None, ""]}, "score": {"$exists": False}}),
                 "quality_min": Config.QUALITY_MIN,
+                "active_mix": list(Config.ACTIVE_MIX),
                 "unusable": await db.scraped_queue.count_documents({"status": "unusable"}),
                 "paused": await is_paused(), "breaker": await breaker_active(), "instance": Config.INSTANCE_ID}
     except Exception as e:
