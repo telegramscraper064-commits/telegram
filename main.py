@@ -62,7 +62,7 @@ from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.tl.types import (InputPeerUser, InputUser, User, UserStatusOnline, UserStatusRecently, UserStatusLastWeek,
                                UserStatusLastMonth, UserStatusOffline, UserStatusEmpty, UserProfilePhotoEmpty)
-from telethon.tl.functions.users import GetUsersRequest
+from telethon.tl.functions.users import GetUsersRequest, GetFullUserRequest
 from telethon.tl.functions.channels import InviteToChannelRequest, JoinChannelRequest, GetParticipantRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest
 from telethon.tl.functions.contacts import UnblockRequest
@@ -82,7 +82,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.10.0-mix"
+VERSION = "5.11.0-ten"
 
 
 class Config:
@@ -110,12 +110,14 @@ class Config:
     # (SpamBot clean = group ki per-inviter limit ≈ 5/din). T3/T4 cap 9 = roz deewar se takrana → breaker 3×/din,
     # aur 20 Sep Shi REAL limited. Ab har tier max 5/din, session 2 adds, din me 3 sessions (2+2+1) spread.
     PACE_PROFILES = {
+        # v5.11 (user, 27 Nov): per account 10/din try karo; group ka ~5th-add throttle clean-flood handler sambhalega
+        #   (early flood → 3h rest → retry; 2nd flood → done for today). Kuch din baad review.
         "safe": dict(ADDS_PER_SESSION=2, IN_SESSION_GAP=(150, 200), SAME_ACCOUNT_MIN_GAP=90 * 60,
-                     TIER_DAILY={1: 2, 2: 4, 3: 5, 4: 5}, TIER_BATCH={1: 1, 2: 2, 3: 2, 4: 2}, GLOBAL_CAP=60),
+                     TIER_DAILY={1: 3, 2: 6, 3: 10, 4: 10}, TIER_BATCH={1: 1, 2: 2, 3: 2, 4: 2}, GLOBAL_CAP=100),
         "fast": dict(ADDS_PER_SESSION=2, IN_SESSION_GAP=(120, 180), SAME_ACCOUNT_MIN_GAP=150 * 60,
-                     TIER_DAILY={1: 3, 2: 5, 3: 5, 4: 5}, TIER_BATCH={1: 1, 2: 2, 3: 2, 4: 2}, GLOBAL_CAP=60),
+                     TIER_DAILY={1: 4, 2: 8, 3: 10, 4: 10}, TIER_BATCH={1: 1, 2: 2, 3: 2, 4: 2}, GLOBAL_CAP=120),
     }
-    GROUP_PER_INVITER_DAILY = 5             # hard ceiling per account per IST day, tier/pace se upar nahi ja sakta
+    GROUP_PER_INVITER_DAILY = int(os.getenv("PER_INVITER_DAILY", "10"))   # hard ceiling per account per IST day (v5.11: 5 → 10)
     PACE = os.getenv("PACE", "safe").strip().lower()
     ADDS_PER_SESSION = 2                    # ek baar connect me max N adds (profile se overwrite)
     IN_SESSION_GAP = (150, 200)             # do adds ke beech
@@ -126,7 +128,7 @@ class Config:
     GLOBAL_MAX_ADDS_PER_DAY = int(os.getenv("GLOBAL_MAX_ADDS_PER_DAY", "40"))
 
     # ---- tiers ----
-    TIER_DAILY = {1: 2, 2: 4, 3: 5, 4: 5}
+    TIER_DAILY = {1: 3, 2: 6, 3: 10, 4: 10}
     TIER_BATCH = {1: 1, 2: 2, 3: 2, 4: 2}
 
     @classmethod
@@ -145,6 +147,8 @@ class Config:
     #   Jo add hote waqt dekhta hi nahi wo na report karta hai na nikalta hai (21 Nov: 80% adds 'recently' walon ke,
     #   left 28%, ~3 report-limit/hafta). Kam-active log = member count badhe, limits ghaten.
     ACTIVE_MIX = tuple(int(x) for x in os.getenv("ACTIVE_MIX", "20,50,30").split(","))
+    # v5.11: din me max itne online/recently (active) log add honge — baaki sab purane/kam-active. 0 = koi active nahi.
+    ACTIVE_DAILY_QUOTA = int(os.getenv("ACTIVE_DAILY_QUOTA", "10"))
     # v5.10 recovery: limit clear hone pe tier wahi (limit pe pehle hi -1 ho chuka) — T1 reset sirf flagged/repeat-offender
     #   (2+ limits in REPEAT_WINDOW_DAYS). Pehle: har clear → T1 + 3 din probation → T4 wapas 3 hafte = ~10 adds/din loss.
     REPEAT_WINDOW_DAYS = 30
@@ -973,11 +977,20 @@ async def join_target(client: TelegramClient):
             return await client.get_entity(getattr(info, "chat", None) or info)
         except InviteHashExpiredError:
             raise RuntimeError("TARGET_GROUP invite expired")
+    ent = await client.get_entity(target)
+    # v5.11 human-like: har session "join" mat bhejo — pehle dekho member hoon ya nahi (phone app bhi yahi karta hai)
     try:
-        await client(JoinChannelRequest(target))
+        await client(GetParticipantRequest(ent, "me"))
+        return ent
+    except UserNotParticipantError:
+        pass
+    except Exception:
+        pass
+    try:
+        await client(JoinChannelRequest(ent))
     except UserAlreadyParticipantError:
         pass
-    return await client.get_entity(target)
+    return ent
 
 
 # ==========================================================
@@ -1179,11 +1192,36 @@ def pick_mix_bucket() -> tuple[str, tuple]:
     return _MIX_BUCKETS[0]
 
 
+ACTIVE_STATUSES = ("online", "recently")
+
+
+async def active_quota_left() -> int:
+    """v5.11: aaj (IST) kitne active (online/recently) adds aur ho sakte hain. Counter system_config.config me
+    (`active_day`, `active_used`) — multi-instance safe ($inc)."""
+    cfg = await db.system_config.find_one({"_id": "config"}, {"active_day": 1, "active_used": 1}) or {}
+    day = ist_day_start_ts()
+    used = int(cfg.get("active_used") or 0) if float(cfg.get("active_day") or 0) == day else 0
+    return max(0, Config.ACTIVE_DAILY_QUOTA - used)
+
+
+async def active_quota_use():
+    day = ist_day_start_ts()
+    r = await db.system_config.update_one({"_id": "config", "active_day": day}, {"$inc": {"active_used": 1}})
+    if not r.matched_count:
+        await db.system_config.update_one({"_id": "config"}, {"$set": {"active_day": day, "active_used": 1}}, upsert=True)
+
+
 async def pick_target(acc: str):
-    """Queue pick with quality: mix-bucket scored → any scored → unscored (oldest) → low (sirf jab kuch aur na ho)."""
+    """Queue pick with quality: mix-bucket scored → any scored → unscored (oldest) → low (sirf jab kuch aur na ho).
+    v5.11: active quota khatam → online/recently kisi bhi lane me nahi uthte."""
     base = {"status": "pending", "username": {"$nin": [None, ""]}, "not_before": {"$not": {"$gt": now_ts()}}}
     upd = {"$set": {"status": "processing", "processing_at": now_ts(), "processing_by": acc}}
+    no_active = await active_quota_left() <= 0
+    if no_active:
+        base["tg_status"] = {"$nin": list(ACTIVE_STATUSES)}
     bucket, statuses = pick_mix_bucket()
+    if no_active and bucket == "active":
+        bucket, statuses = _MIX_BUCKETS[1]
     doc = await db.scraped_queue.find_one_and_update({**base, "score": {"$gte": Config.QUALITY_MIN}, "tg_status": {"$in": list(statuses)}}, upd,
                                                      sort=[("score", DESCENDING), ("_id", ASCENDING)])
     if doc:
@@ -1637,6 +1675,13 @@ async def pick_injector_account():
 async def inject_session(client: TelegramClient, acc: str, account: dict) -> tuple[int, str]:
     """Ek connect = max ADDS_PER_SESSION adds (tier-1 = 1). Returns (adds, outcome)."""
     target = await join_target(client)
+    # v5.11 human-like: group kholna = messages padhna (read receipt), phir members add karna
+    if random.random() < 0.6:
+        try:
+            await client.send_read_acknowledge(target)
+            await asyncio.sleep(random.uniform(2, 6))
+        except Exception:
+            pass
     tier = account.get("tier", 2)
     per_session = min(Config.ADDS_PER_SESSION, Config.TIER_BATCH.get(tier, 2))
     daily_left = Config.TIER_DAILY.get(tier, 2) - account.get("daily_adds", 0)
@@ -1646,6 +1691,7 @@ async def inject_session(client: TelegramClient, acc: str, account: dict) -> tup
     attempts = 0
     max_attempts = todo * 3 + 2          # skips/unresolvable session ko nahi todte; sirf successful adds ginte hain
     low_skips = 0
+    active_skips = 0
     while done < todo and attempts < max_attempts:
         attempts += 1
         # v5.9: quality-first pick (score desc) → unscored → low
@@ -1676,7 +1722,22 @@ async def inject_session(client: TelegramClient, acc: str, account: dict) -> tup
             logger.info(f"🎯 [{acc}] skip {uid} (@{doc.get('username')}) score {fresh['score']} < {Config.QUALITY_MIN}")
             await asyncio.sleep(random.uniform(2, 5))
             continue
+        # v5.11: fresh status active nikla par aaj ka active quota khatam → wapas queue (ab active bucket me), skip
+        if fresh.get("tg_status") in ACTIVE_STATUSES and active_skips < 3 and await active_quota_left() <= 0:
+            active_skips += 1
+            attempts -= 1
+            await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {**fresh, "status": "pending"}, "$unset": {"processing_at": "", "processing_by": ""}})
+            logger.info(f"🎛 [{acc}] skip {uid} (@{doc.get('username')}) — active quota full today")
+            await asyncio.sleep(random.uniform(2, 5))
+            continue
         await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": fresh})
+        # v5.11 human-like: kabhi-kabhi profile khol ke dekhna, phir add
+        if random.random() < 0.5:
+            try:
+                await client(GetFullUserRequest(user))
+                await asyncio.sleep(random.uniform(2, 6))
+            except Exception:
+                pass
         # v5.7.1: ALREADY-MEMBER CHECK. 22 Sep: 13 me se 12 "adds" aise users the jo pehle se group me the —
         # Telegram InviteToChannel unpe silently "ok" deta hai (na error, na missing_invitees) → fake count, slot waste.
         try:
@@ -1702,8 +1763,10 @@ async def inject_session(client: TelegramClient, acc: str, account: dict) -> tup
                 pass
             await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {"status": "added", "added_by": acc, "added_at": now_ts()}})
             await db.accounts_pool.update_one({"account_id": acc}, {"$inc": {"daily_adds": 1, "total_added": 1}, "$set": {"last_used": now_ts()}})
-            await log_event("add", acc, user_id=uid)
-            logger.info(f"✅ [{acc} T{tier}] added {uid} ({done}/{todo})")
+            await log_event("add", acc, user_id=uid, st=fresh.get("tg_status"))
+            if fresh.get("tg_status") in ACTIVE_STATUSES:
+                await active_quota_use()
+            logger.info(f"✅ [{acc} T{tier}] added {uid} [{fresh.get('tg_status')}] ({done}/{todo})")
             if done < todo:
                 gap = rnd(Config.IN_SESSION_GAP)
                 logger.info(f"   ⏸ in-session gap {gap}s")
@@ -2005,13 +2068,17 @@ if admin_client:
                 await event.reply("usage: `unblock <user_id>`")
         elif c.startswith("mix"):
             # v5.10: `mix` → current + pending supply per bucket; `mix 20,50,30` → set active:week:month percent
-            if len(parts) == 2 and re.fullmatch(r"\d{1,3},\d{1,3},\d{1,3}", parts[1]):
+            if len(parts) == 3 and parts[1] == "quota" and parts[2].isdigit():
+                Config.ACTIVE_DAILY_QUOTA = int(parts[2])
+                await db.system_config.update_one({"_id": "config"}, {"$set": {"active_quota": Config.ACTIVE_DAILY_QUOTA}}, upsert=True)
+                await event.reply(f"✅ active quota = {Config.ACTIVE_DAILY_QUOTA}/din")
+            elif len(parts) == 2 and re.fullmatch(r"\d{1,3},\d{1,3},\d{1,3}", parts[1]):
                 Config.ACTIVE_MIX = tuple(int(x) for x in parts[1].split(","))
                 await db.system_config.update_one({"_id": "config"}, {"$set": {"active_mix": list(Config.ACTIVE_MIX)}}, upsert=True)
                 await event.reply(f"✅ mix active:week:month = {Config.ACTIVE_MIX}")
             else:
                 base = {"status": "pending", "username": {"$nin": [None, ""]}, "score": {"$gte": Config.QUALITY_MIN}}
-                lines = [f"🎛 *Mix* active:week:month = {Config.ACTIVE_MIX} (pending good per bucket)"]
+                lines = [f"🎛 *Mix* active:week:month = {Config.ACTIVE_MIX} | active quota {Config.ACTIVE_DAILY_QUOTA - await active_quota_left()}/{Config.ACTIVE_DAILY_QUOTA} used today (pending good per bucket)"]
                 for name, sts in _MIX_BUCKETS:
                     lines.append(f"• {name}: {await db.scraped_queue.count_documents({**base, 'tg_status': {'$in': list(sts)}})}")
                 since = ist_day_start_ts() - 6 * 86400
@@ -2054,7 +2121,7 @@ if admin_client:
                               "`harvest` `harvest now` `channel add|remove|enable|reset|bad|ok <name>`  (bad/ok = source quarantine v5.9.3)\n"
                               "`blocked` `block <uid>` `unblock <uid>`  (DO-NOT-TOUCH list)\n"
                               "`quality` `quality min <0-100>`  (v5.9 target scoring)\n"
-                              "`mix` `mix 20,50,30`  (v5.10 active:week:month target mix)")
+                              "`mix` `mix 20,50,30` `mix quota <n>`  (v5.10/11 target mix + active/din quota)")
 
 
 # ==========================================================
@@ -2102,6 +2169,8 @@ async def delayed_engine_start():
             Config.QUALITY_MIN = int(cfg0["quality_min"])
         if cfg0.get("active_mix"):
             Config.ACTIVE_MIX = tuple(int(x) for x in cfg0["active_mix"])
+        if cfg0.get("active_quota") is not None:
+            Config.ACTIVE_DAILY_QUOTA = int(cfg0["active_quota"])
         logger.info(f"⚙️ pace={Config.PACE} | {Config.ADDS_PER_SESSION}/session | daily {Config.TIER_DAILY} | cap {Config.GLOBAL_MAX_ADDS_PER_DAY}")
         await migrate_legacy_statuses()
         try:
@@ -2164,6 +2233,8 @@ async def health():
                 "pending_unscored": await db.scraped_queue.count_documents({"status": "pending", "username": {"$nin": [None, ""]}, "score": {"$exists": False}}),
                 "quality_min": Config.QUALITY_MIN,
                 "active_mix": list(Config.ACTIVE_MIX),
+                "active_quota": Config.ACTIVE_DAILY_QUOTA,
+                "tier_daily": Config.TIER_DAILY,
                 "unusable": await db.scraped_queue.count_documents({"status": "unusable"}),
                 "paused": await is_paused(), "breaker": await breaker_active(), "instance": Config.INSTANCE_ID}
     except Exception as e:
