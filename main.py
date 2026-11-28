@@ -82,7 +82,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.11.0-ten"
+VERSION = "5.11.1-ten"
 
 
 class Config:
@@ -1723,10 +1723,11 @@ async def inject_session(client: TelegramClient, acc: str, account: dict) -> tup
             await asyncio.sleep(random.uniform(2, 5))
             continue
         # v5.11: fresh status active nikla par aaj ka active quota khatam → wapas queue (ab active bucket me), skip
-        if fresh.get("tg_status") in ACTIVE_STATUSES and active_skips < 3 and await active_quota_left() <= 0:
+        # v5.11.1: skip cap 3 → 8 aur not_before +1 din (28 Nov: quota 10 par 16 active gaye — purane "week/month" docs JIT pe "recently" nikle)
+        if fresh.get("tg_status") in ACTIVE_STATUSES and active_skips < 8 and await active_quota_left() <= 0:
             active_skips += 1
             attempts -= 1
-            await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {**fresh, "status": "pending"}, "$unset": {"processing_at": "", "processing_by": ""}})
+            await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {**fresh, "status": "pending", "not_before": now_ts() + 86400}, "$unset": {"processing_at": "", "processing_by": ""}})
             logger.info(f"🎛 [{acc}] skip {uid} (@{doc.get('username')}) — active quota full today")
             await asyncio.sleep(random.uniform(2, 5))
             continue
