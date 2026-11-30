@@ -82,7 +82,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.11.1-ten"
+VERSION = "5.12.0-mid"
 
 
 class Config:
@@ -112,12 +112,14 @@ class Config:
     PACE_PROFILES = {
         # v5.11 (user, 27 Nov): per account 10/din try karo; group ka ~5th-add throttle clean-flood handler sambhalega
         #   (early flood → 3h rest → retry; 2nd flood → done for today). Kuch din baad review.
+        # v5.12 (30 Nov review): 10/din pe 3 din → T4 8 tak aaram se, 9-10 pe agle din flood+limit (Mahaveer/Netaji),
+        #   T3 ka 2nd attempt sirf extra flood; FloodWait 1h+ dikhne laga. Beech ka raasta: T4 8, T3 6, T2 4, T1 3.
         "safe": dict(ADDS_PER_SESSION=2, IN_SESSION_GAP=(150, 200), SAME_ACCOUNT_MIN_GAP=90 * 60,
-                     TIER_DAILY={1: 3, 2: 6, 3: 10, 4: 10}, TIER_BATCH={1: 1, 2: 2, 3: 2, 4: 2}, GLOBAL_CAP=100),
+                     TIER_DAILY={1: 3, 2: 4, 3: 6, 4: 8}, TIER_BATCH={1: 1, 2: 2, 3: 2, 4: 2}, GLOBAL_CAP=90),
         "fast": dict(ADDS_PER_SESSION=2, IN_SESSION_GAP=(120, 180), SAME_ACCOUNT_MIN_GAP=150 * 60,
-                     TIER_DAILY={1: 4, 2: 8, 3: 10, 4: 10}, TIER_BATCH={1: 1, 2: 2, 3: 2, 4: 2}, GLOBAL_CAP=120),
+                     TIER_DAILY={1: 3, 2: 4, 3: 6, 4: 8}, TIER_BATCH={1: 1, 2: 2, 3: 2, 4: 2}, GLOBAL_CAP=100),
     }
-    GROUP_PER_INVITER_DAILY = int(os.getenv("PER_INVITER_DAILY", "10"))   # hard ceiling per account per IST day (v5.11: 5 → 10)
+    GROUP_PER_INVITER_DAILY = int(os.getenv("PER_INVITER_DAILY", "8"))   # hard ceiling per account per IST day (v5.11: 5→10, v5.12: 8)
     PACE = os.getenv("PACE", "safe").strip().lower()
     ADDS_PER_SESSION = 2                    # ek baar connect me max N adds (profile se overwrite)
     IN_SESSION_GAP = (150, 200)             # do adds ke beech
@@ -128,7 +130,7 @@ class Config:
     GLOBAL_MAX_ADDS_PER_DAY = int(os.getenv("GLOBAL_MAX_ADDS_PER_DAY", "40"))
 
     # ---- tiers ----
-    TIER_DAILY = {1: 3, 2: 6, 3: 10, 4: 10}
+    TIER_DAILY = {1: 3, 2: 4, 3: 6, 4: 8}
     TIER_BATCH = {1: 1, 2: 2, 3: 2, 4: 2}
 
     @classmethod
