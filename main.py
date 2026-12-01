@@ -84,7 +84,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.14.0-warmup"
+VERSION = "5.14.1-warmup"
 
 
 class Config:
@@ -2334,15 +2334,27 @@ async def warmup_session(ca: TelegramClient, cb: TelegramClient, a: dict, b: dic
         await warmup_ensure_contacts(ca, cb, a, b)
         await db.accounts_pool.update_one({"account_id": acc}, {"$set": {"warmup_contacts_ok": True}})
         await asyncio.sleep(random.uniform(20, 60))
-    ea = await cb.get_entity("+" + (a.get("phone") or "").lstrip("+")) if a.get("phone") else await cb.get_input_entity(a["tg_user_id"])
-    eb = await ca.get_entity("+" + (b.get("phone") or "").lstrip("+")) if b.get("phone") else await ca.get_input_entity(b["tg_user_id"])
+    async def _resolve(cli, other):
+        for key in ("+" + (other.get("phone") or "").lstrip("+") if other.get("phone") else None, other.get("tg_username"), other.get("tg_user_id")):
+            if not key:
+                continue
+            try:
+                return await cli.get_entity(key)
+            except Exception as e:
+                logger.info(f"[warmup] resolve {key}: {type(e).__name__}")
+        raise RuntimeError(f"partner resolve failed: {other.get('account_id')}")
+    ea = await _resolve(cb, a)
+    eb = await _resolve(ca, b)
     lines = warmup_talk.build_session(int(a.get("warmup_thread_idx", 0) or 0))
     sent = 0
     for who, text in lines:
         cli, peer, reader, rpeer = (ca, eb, cb, ea) if who == "A" else (cb, ea, ca, eb)
         try:
-            await cli.action(peer, "typing")
-            await asyncio.sleep(min(25, 2 + len(text) / 9))
+            try:
+                async with cli.action(peer, "typing"):
+                    await asyncio.sleep(min(25, 2 + len(text) / 9))
+            except Exception:
+                await asyncio.sleep(3)
             await cli.send_message(peer, text)
             sent += 1
             await asyncio.sleep(random.uniform(4, 20))
@@ -2352,10 +2364,10 @@ async def warmup_session(ca: TelegramClient, cb: TelegramClient, a: dict, b: dic
                 pass
             await asyncio.sleep(rnd(Config.WARMUP_LINE_GAP))
         except FloodWaitError as e:
-            logger.info(f"[warmup {acc}] floodwait {e.seconds}")
+            logger.warning(f"[warmup {acc}] floodwait {e.seconds} after {sent} msgs")
             break
         except Exception as e:
-            logger.info(f"[warmup {acc}] line: {type(e).__name__}: {e}")
+            logger.error(f"[warmup {acc}] line {sent} ({who}): {type(e).__name__}: {e}")
             break
     return sent
 
