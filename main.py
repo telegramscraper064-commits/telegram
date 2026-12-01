@@ -64,7 +64,7 @@ from telethon.tl.types import (InputPeerUser, InputUser, User, UserStatusOnline,
                                UserStatusLastMonth, UserStatusOffline, UserStatusEmpty, UserProfilePhotoEmpty)
 from telethon.tl.functions.users import GetUsersRequest, GetFullUserRequest
 from telethon.tl.functions.channels import InviteToChannelRequest, JoinChannelRequest, GetParticipantRequest
-from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest
+from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest, ExportChatInviteRequest
 from telethon.tl.functions.contacts import UnblockRequest
 from telethon.errors import (
     FloodWaitError, PeerFloodError, UserPrivacyRestrictedError, UserNotMutualContactError,
@@ -73,7 +73,7 @@ from telethon.errors import (
     AuthKeyDuplicatedError, AuthKeyUnregisteredError, SessionRevokedError,
     UserDeactivatedError, UserDeactivatedBanError, PhoneNumberBannedError,
     UserNotParticipantError,
-    YouBlockedUserError,
+    YouBlockedUserError, UserIsBlockedError, InputUserDeactivatedError, PeerIdInvalidError,
 )
 
 # ==========================================================
@@ -82,7 +82,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.12.0-mid"
+VERSION = "5.13.0-dm"
 
 
 class Config:
@@ -151,6 +151,27 @@ class Config:
     ACTIVE_MIX = tuple(int(x) for x in os.getenv("ACTIVE_MIX", "20,50,30").split(","))
     # v5.11: din me max itne online/recently (active) log add honge — baaki sab purane/kam-active. 0 = koi active nahi.
     ACTIVE_DAILY_QUOTA = int(os.getenv("ACTIVE_DAILY_QUOTA", "10"))
+
+    # ---------- v5.13 DM / invite-link track (role "dm" accounts only) ----------
+    # Privacy-restricted users (add impossible) ko ek personal bilingual DM me group ka invite link.
+    # Alag accounts, alag quota (DM = stranger-message limit), add-track se zero overlap.
+    DM_ACTIVE_HOURS_IST = os.getenv("DM_ACTIVE_HOURS_IST", "9-21").strip()
+    DM_TIER_DAILY = {1: 8, 2: 12, 3: 16, 4: 25}        # per account per IST day
+    DM_PER_SESSION = {1: 1, 2: 2, 3: 2, 4: 3}            # ek connect me max DMs
+    DM_IN_SESSION_GAP = (360, 720)                        # 6-12 min between DMs (same account)
+    DM_SAME_ACCOUNT_MIN_GAP = 40 * 60
+    DM_BETWEEN_ACCOUNTS_GAP = (300, 600)
+    DM_TIER_UP_DAYS = 3                                   # 3 clean days -> dm_tier+1
+    DM_MIN_SCORE = int(os.getenv("DM_MIN_SCORE", "50"))
+    DM_RECENT_ONLINE_DAYS = 7
+    DM_BREAKER_FLOODS = 2                                 # 2 DM floods / day -> DM track 24h pause
+    DM_DEFAULT_LINK = os.getenv("DM_DEFAULT_LINK", "t.me/agriquizworld")
+    DM_OPTOUT_WORDS = ("stop", "nahi", "nhi", "no", "block", "mat", "unsubscribe", "spam", "report", "\u0928\u0939\u0940\u0902", "\u092e\u0924")
+    # LOCKED by user 01 Dec 2026 — text change sirf user ki approval se. {name} = first name, {link} = per-account invite link.
+    DM_TEMPLATE = ("{name} \u091c\u0940 \u0928\u092e\u0938\u094d\u0924\u0947,\n"
+                   "\u0905\u0917\u0930 \u0906\u092a Agri Supervisor / AFO / ICAR / other agriculture exam \u0915\u0940 \u0924\u0948\u092f\u093e\u0930\u0940 \u092e\u0947\u0902 \u0939\u0948\u0902 \u0924\u094b \u092f\u0939 free quiz group \u0926\u0947\u0916 \u0932\u0940\u091c\u093f\u090f \u2013 \u0930\u094b\u091c\u093c PYQ\u2011based quiz, answer key \u0914\u0930 trick.\n\n"
+                   "Hello {name}, if you're preparing for Agri Supervisor / other agriculture exam / AFO / ICAR, check this free quiz group \u2013 daily PYQ\u2011based quiz, answer key & tricks.\n\n"
+                   "\U0001F449 {link}")
     # v5.10 recovery: limit clear hone pe tier wahi (limit pe pehle hi -1 ho chuka) — T1 reset sirf flagged/repeat-offender
     #   (2+ limits in REPEAT_WINDOW_DAYS). Pehle: har clear → T1 + 3 din probation → T4 wapas 3 hafte = ~10 adds/din loss.
     REPEAT_WINDOW_DAYS = 30
@@ -833,6 +854,12 @@ async def lifecycle_tick():
     # daily counter reset (IST midnight se)
     today = datetime.now(Config.IST).strftime("%Y-%m-%d")
     await db.accounts_pool.update_many({"day_key": {"$ne": today}}, {"$set": {"daily_adds": 0, "day_key": today}})
+    await db.accounts_pool.update_many({"roles": "dm", "dm_day_key": {"$ne": today}}, {"$set": {"dm_daily": 0, "dm_day_key": today}})
+    # v5.13: dm tier up — 3 clean days
+    async for a in db.accounts_pool.find({"roles": "dm", "state": STATE_ACTIVE, "dm_tier": {"$lt": 4},
+                                          "dm_clean_since": {"$gt": 0, "$lte": now - Config.DM_TIER_UP_DAYS * 86400}}):
+        await db.accounts_pool.update_many({"account_id": a["account_id"]}, {"$set": {"dm_tier": a.get("dm_tier", 1) + 1, "dm_clean_since": now}})
+        logger.info(f"⬆️ [dm] {a['account_id']} dm_tier {a.get('dm_tier', 1)} → {a.get('dm_tier', 1) + 1}")
     # stale processing
     await db.scraped_queue.update_many(
         {"status": "processing", "processing_at": {"$lt": now - Config.PROCESSING_STALE_SECONDS}},
@@ -1599,9 +1626,10 @@ async def harvester_engine():
             now = now_ts()
             capped = {"$or": [{"rest_until": {"$gt": now}}, {"last_used": {"$gt": now - Config.SAME_ACCOUNT_MIN_GAP}},
                               {"$expr": {"$gte": ["$daily_adds", {"$switch": {"branches": [{"case": {"$eq": ["$tier", t]}, "then": d} for t, d in Config.TIER_DAILY.items()], "default": 2}}]}}]}
-            account = await claim_account({"state": {"$in": [STATE_FLAGGED, STATE_LIMITED]}}, "last_harvest_time") \
-                or await claim_account({"state": STATE_RESTING, "rest_until": {"$gt": now}}, "last_harvest_time") \
-                or await claim_account({"state": {"$in": [STATE_ACTIVE, STATE_PROBATION]}, **capped}, "last_harvest_time")
+            nd = {"roles": {"$ne": "dm"}}   # v5.13: DM accounts harvest bhi nahi karte (poora alag footprint)
+            account = await claim_account({"state": {"$in": [STATE_FLAGGED, STATE_LIMITED]}, **nd}, "last_harvest_time") \
+                or await claim_account({"state": STATE_RESTING, "rest_until": {"$gt": now}, **nd}, "last_harvest_time") \
+                or await claim_account({"state": {"$in": [STATE_ACTIVE, STATE_PROBATION]}, **capped, **nd}, "last_harvest_time")
             if not account:
                 logger.info("🕷️ koi idle account nahi (sab add-ready) — 10 min baad")
                 await asyncio.sleep(600)
@@ -1667,6 +1695,7 @@ async def pick_injector_account():
     """Add-capable, apni daily tier limit ke andar, 45 min se use nahi hua. Sabse purana pehle."""
     now = now_ts()
     q = {"state": {"$in": [STATE_ACTIVE, STATE_PROBATION]},
+         "roles": {"$ne": "dm"},                                   # v5.13: DM-track accounts kabhi add nahi karte
          "last_used": {"$not": {"$gt": now - Config.SAME_ACCOUNT_MIN_GAP}},
          "$expr": {"$lt": [{"$ifNull": ["$daily_adds", 0]},
                            {"$switch": {"branches": [{"case": {"$eq": ["$tier", t]}, "then": d} for t, d in Config.TIER_DAILY.items()],
@@ -1873,6 +1902,297 @@ async def injector_engine():
 
 
 # ==========================================================
+# v5.13 MESSENGER / DM TRACK  (role "dm" accounts)
+# ==========================================================
+def dm_in_hours() -> bool:
+    try:
+        a, b = (int(x) for x in Config.DM_ACTIVE_HOURS_IST.split("-"))
+    except Exception:
+        a, b = 9, 21
+    return a <= datetime.now(Config.IST).hour < b
+
+
+async def dm_paused_until() -> float:
+    cfg = await db.system_config.find_one({"_id": "config"}, {"dm_paused_until": 1, "dm_paused": 1}) or {}
+    if cfg.get("dm_paused"):
+        return float("inf")
+    return float(cfg.get("dm_paused_until") or 0)
+
+
+def dm_cap(account: dict) -> int:
+    return Config.DM_TIER_DAILY.get(int(account.get("dm_tier", 1) or 1), 8)
+
+
+async def dm_sent_today() -> int:
+    return await db.events.count_documents({"kind": "dm_sent", "t": {"$gt": ist_day_start_ts()}})
+
+
+async def pick_dm_account():
+    now = now_ts()
+    q = {"roles": "dm", "state": {"$in": [STATE_ACTIVE, STATE_PROBATION]},
+         "dm_last_used": {"$not": {"$gt": now - Config.DM_SAME_ACCOUNT_MIN_GAP}},
+         "$expr": {"$lt": [{"$ifNull": ["$dm_daily", 0]},
+                           {"$switch": {"branches": [{"case": {"$eq": [{"$ifNull": ["$dm_tier", 1]}, t]}, "then": d} for t, d in Config.DM_TIER_DAILY.items()],
+                                        "default": Config.DM_TIER_DAILY[1]}}]}}
+    return await claim_account(q, "dm_last_used")
+
+
+async def pick_dm_target(acc: str):
+    """Privacy-restricted (add impossible) + username + recent online + good score + kabhi DM nahi hua. Atomic claim."""
+    now = now_ts()
+    base = {"username": {"$nin": [None, ""]}, "dm_status": {"$exists": False},
+            "$or": [{"status": "invalid", "reason": {"$regex": "privacy|UserPrivacyRestricted", "$options": "i"}},
+                    {"status": "dm_pending"}]}
+    for lane, extra in (("hot", {"score": {"$gte": Config.DM_MIN_SCORE}, "tg_status": {"$in": list(ACTIVE_STATUSES)}}),
+                        ("warm", {"score": {"$gte": Config.DM_MIN_SCORE}, "last_online": {"$gte": now - Config.DM_RECENT_ONLINE_DAYS * 86400}}),
+                        ("any", {"score": {"$gte": Config.DM_MIN_SCORE}})):
+        doc = await db.scraped_queue.find_one_and_update({**base, **extra}, {"$set": {"dm_status": "processing", "dm_by": acc, "dm_at": now}},
+                                                         sort=[("score", DESCENDING)], return_document=ReturnDocument.AFTER)
+        if doc:
+            return doc, lane
+    return None, None
+
+
+async def dm_release(doc, status: str, reason: str = "", **extra):
+    await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {"dm_status": status, "dm_reason": reason[:80], "dm_at": now_ts(), **extra}})
+
+
+async def dm_invite_link(client: TelegramClient, acc: str, account: dict, target) -> str:
+    """Per-account named invite link (join attribution). Admin rights ho to khud banao, warna bot `dm link` se set ya default."""
+    if account.get("dm_invite_link"):
+        return account["dm_invite_link"]
+    try:
+        r = await client(ExportChatInviteRequest(target, title=f"dm-{acc}"[:32]))
+        link = r.link.replace("https://", "")
+        await db.accounts_pool.update_one({"account_id": acc}, {"$set": {"dm_invite_link": link}})
+        logger.info(f"🔗 [dm] {acc} invite link created {link}")
+        return link
+    except Exception as e:
+        logger.info(f"[dm] {acc} cannot create named link ({type(e).__name__}) → default link")
+        return Config.DM_DEFAULT_LINK
+
+
+def dm_render(name: str, link: str) -> str:
+    name = (name or "").strip().split(" ")[0][:24] or "Student"
+    return Config.DM_TEMPLATE.format(name=name, link=link)
+
+
+async def dm_handle_flood(client: TelegramClient, acc: str, code: str) -> str:
+    info = await ask_spambot(client)
+    st = await apply_verdict(acc, info, f"dm_flood:{code}")
+    a = await db.accounts_pool.find_one({"account_id": acc}, {"dm_tier": 1}) or {}
+    await db.accounts_pool.update_one({"account_id": acc}, {"$set": {"dm_tier": max(1, int(a.get("dm_tier", 1) or 1) - 1), "dm_clean_since": 0}})
+    await log_event("dm_flood", acc, code=code, verdict=info["verdict"], new_state=st)
+    floods = await db.events.count_documents({"kind": "dm_flood", "t": {"$gt": ist_day_start_ts()}})
+    if floods >= Config.DM_BREAKER_FLOODS:
+        until = now_ts() + 24 * 3600
+        await db.system_config.update_one({"_id": "config"}, {"$set": {"dm_paused_until": until}}, upsert=True)
+        await notify_admin(f"🔌 *DM BREAKER* — {floods} DM floods aaj. DM track {ist(until)} IST tak paused. `dm resume` se force-on.")
+    return st
+
+
+async def dm_check_replies(client: TelegramClient, acc: str):
+    """Session start pe: jin users ko DM bheja tha unke unread replies padho → admin ko forward, opt-out → blacklist. Auto-reply kabhi nahi."""
+    try:
+        async for d in client.iter_dialogs(limit=25):
+            if not d.is_user or not d.unread_count or not d.message or d.message.out:
+                continue
+            uid = d.entity.id
+            doc = await db.scraped_queue.find_one({"user_id": uid, "dm_status": {"$in": ["sent", "replied", "joined"]}}, {"_id": 1, "username": 1, "name": 1, "dm_status": 1})
+            if not doc:
+                continue
+            text = (d.message.message or "").strip()
+            low = text.lower()
+            await client.send_read_acknowledge(d.entity)
+            if any(w in low for w in Config.DM_OPTOUT_WORDS) and len(low) < 40:
+                await dm_release(doc, "optout", text[:60])
+                await block_user(uid, doc, acc, "dm_optout")
+                await log_event("dm_optout", acc, user_id=uid, note=text[:100])
+            elif doc.get("dm_status") != "joined":
+                await dm_release(doc, "replied", text[:60])
+                await log_event("dm_reply", acc, user_id=uid, note=text[:200])
+            await notify_admin(f"💬 *DM reply* → `{acc}` se @{doc.get('username')} ({(doc.get('name') or '')[:20]}):\n{text[:300]}")
+    except Exception as e:
+        logger.info(f"[dm] replies {acc}: {type(e).__name__}: {e}")
+
+
+async def dm_verify_joins(client: TelegramClient, acc: str, target, budget: int = 12):
+    """24h+ purane 'sent' DMs ke liye GetParticipant → joined? (per session max `budget` checks)."""
+    cutoff = now_ts() - 24 * 3600
+    cur = db.scraped_queue.find({"dm_by": acc, "dm_status": {"$in": ["sent", "replied"]}, "dm_at": {"$lt": cutoff},
+                                 "$or": [{"dm_verified_at": {"$exists": False}}, {"dm_verified_at": {"$lt": now_ts() - 3 * 86400}}]}).limit(budget)
+    async for doc in cur:
+        try:
+            ent = await resolve_entity(client, doc)
+            if not ent:
+                await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {"dm_verified_at": now_ts()}})
+                continue
+            await client(GetParticipantRequest(target, ent))
+            await dm_release(doc, "joined", "verified", dm_joined_at=now_ts(), dm_verified_at=now_ts())
+            await db.accounts_pool.update_one({"account_id": acc}, {"$inc": {"dm_joined": 1}})
+            await log_event("dm_joined", acc, user_id=doc["user_id"])
+            logger.info(f"🎉 [dm] {doc['user_id']} joined via {acc}")
+        except UserNotParticipantError:
+            await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {"dm_verified_at": now_ts()}})
+        except FloodWaitError:
+            break
+        except Exception:
+            await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {"dm_verified_at": now_ts()}})
+        await asyncio.sleep(random.uniform(3, 8))
+
+
+async def dm_session(client: TelegramClient, acc: str, account: dict) -> tuple[int, str]:
+    target = await join_target(client)
+    try:
+        await client.send_read_acknowledge(target)
+    except Exception:
+        pass
+    await dm_check_replies(client, acc)
+    if random.random() < 0.5:
+        await dm_verify_joins(client, acc, target)
+    link = await dm_invite_link(client, acc, account, target)
+    tier = int(account.get("dm_tier", 1) or 1)
+    todo = max(0, min(Config.DM_PER_SESSION.get(tier, 1), dm_cap(account) - int(account.get("dm_daily", 0) or 0)))
+    done, attempts = 0, 0
+    while done < todo and attempts < todo * 3 + 2:
+        attempts += 1
+        doc, lane = await pick_dm_target(acc)
+        if not doc:
+            return done, "queue_empty"
+        uid = doc["user_id"]
+        if await db.blocked_users.find_one({"user_id": uid}, {"_id": 1}) or await db.master_blacklist.find_one({"user_id": uid}, {"_id": 1}):
+            await dm_release(doc, "skipped", "blocked_or_added")
+            continue
+        user = await resolve_entity(client, doc)
+        if not user or getattr(user, "bot", False) or getattr(user, "deleted", False):
+            await dm_release(doc, "invalid", "unresolvable_or_bot")
+            continue
+        try:   # already member? (DM ki zaroorat nahi)
+            await client(GetParticipantRequest(target, user))
+            await dm_release(doc, "already_member")
+            continue
+        except UserNotParticipantError:
+            pass
+        except Exception:
+            pass
+        if Config.TEST_MODE:
+            logger.info(f"🧪 [DRY dm] {acc} → {uid}")
+            await dm_release(doc, "sent", "dry")
+            done += 1
+            continue
+        try:
+            await asyncio.sleep(random.uniform(3, 9))           # profile dekhna → type karna
+            try:
+                await client.action(user, "typing")
+                await asyncio.sleep(random.uniform(4, 9))
+            except Exception:
+                pass
+            msg = await client.send_message(user, dm_render(getattr(user, "first_name", None) or doc.get("name"), link), link_preview=True)
+        except PeerFloodError:
+            await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$unset": {"dm_status": "", "dm_by": "", "dm_reason": ""}})
+            st = await dm_handle_flood(client, acc, "flood_peer")
+            return done, "flood"
+        except FloodWaitError as e:
+            await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$unset": {"dm_status": "", "dm_by": "", "dm_reason": ""}})
+            if e.seconds > 1800:
+                st = await dm_handle_flood(client, acc, f"flood_wait_{e.seconds}")
+                return done, "flood"
+            await asyncio.sleep(e.seconds + 15)
+            continue
+        except (UserIsBlockedError, YouBlockedUserError, UserPrivacyRestrictedError, InputUserDeactivatedError, PeerIdInvalidError, ChatWriteForbiddenError) as e:
+            await dm_release(doc, "failed", type(e).__name__)
+            await asyncio.sleep(random.uniform(5, 15))
+            continue
+        except DEAD_SESSION_ERRORS:
+            raise
+        except Exception as e:
+            await dm_release(doc, "failed", f"{type(e).__name__}: {e}")
+            await asyncio.sleep(random.uniform(5, 15))
+            continue
+        done += 1
+        await dm_release(doc, "sent", lane, dm_msg_id=getattr(msg, "id", None))
+        await db.accounts_pool.update_one({"account_id": acc}, {"$inc": {"dm_daily": 1, "dm_total": 1}, "$set": {"dm_last_used": now_ts()}})
+        await log_event("dm_sent", acc, user_id=uid, lane=lane)
+        logger.info(f"✉️ [dm {acc} T{tier}] sent → {uid} @{doc.get('username')} [{lane}] ({done}/{todo})")
+        if done < todo:
+            await asyncio.sleep(rnd(Config.DM_IN_SESSION_GAP))
+    return done, "ok" if done else "no_dm"
+
+
+async def messenger_engine():
+    logger.info("✉️ Messenger (DM track) started")
+    while is_engine_running:
+        try:
+            await heartbeat("messenger")
+            if await is_paused() or not dm_in_hours():
+                await asyncio.sleep(600)
+                continue
+            if await dm_paused_until() > now_ts():
+                await asyncio.sleep(1800)
+                continue
+            if not await db.accounts_pool.count_documents({"roles": "dm"}):
+                await asyncio.sleep(3600)
+                continue
+            account = await pick_dm_account()
+            if not account:
+                await asyncio.sleep(900)
+                continue
+            acc = account["account_id"]
+            logger.info(f"✉️ [dm] {acc} [T{account.get('dm_tier', 1)} {account.get('state')}] today {account.get('dm_daily', 0)}/{dm_cap(account)}")
+            client = make_client(account["session_string"], acc)
+            hb = asyncio.create_task(lock_heartbeat(acc))
+            try:
+                await client.connect()
+                if not await client.is_user_authorized():
+                    await mark_session_dead(acc, "unauthorized")
+                    continue
+                n, outcome = await dm_session(client, acc, account)
+                upd = {"dm_last_used": now_ts(), "last_outcome": f"dm:{outcome}"}
+                if n > 0 and account.get("state") == STATE_ACTIVE and not account.get("dm_clean_since"):
+                    upd["dm_clean_since"] = now_ts()
+                await db.accounts_pool.update_one({"account_id": acc}, {"$set": upd})
+                logger.info(f"   [dm] session done: {n} sent, outcome={outcome}")
+                if outcome == "queue_empty":
+                    await asyncio.sleep(3600)
+            except DEAD_SESSION_ERRORS as e:
+                await mark_session_dead(acc, type(e).__name__)
+            except Exception as e:
+                logger.error(f"⚠️ messenger {acc}: {type(e).__name__}: {e}")
+            finally:
+                hb.cancel()
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                await release_account(acc)
+            await asyncio.sleep(rnd(Config.DM_BETWEEN_ACCOUNTS_GAP))
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error(f"Messenger loop: {type(e).__name__}: {e}")
+            await asyncio.sleep(60)
+
+
+async def build_dm_status() -> str:
+    d0 = ist_day_start_ts()
+    sent = await db.events.count_documents({"kind": "dm_sent", "t": {"$gt": d0}})
+    joined = await db.events.count_documents({"kind": "dm_joined", "t": {"$gt": d0}})
+    replied = await db.events.count_documents({"kind": "dm_reply", "t": {"$gt": d0}})
+    floods = await db.events.count_documents({"kind": "dm_flood", "t": {"$gt": d0}})
+    tot_sent = await db.scraped_queue.count_documents({"dm_status": {"$in": ["sent", "replied", "joined"]}})
+    tot_join = await db.scraped_queue.count_documents({"dm_status": "joined"})
+    pool = await db.scraped_queue.count_documents({"dm_status": {"$exists": False}, "username": {"$nin": [None, ""]}, "score": {"$gte": Config.DM_MIN_SCORE},
+                                                   "status": "invalid", "reason": {"$regex": "privacy|UserPrivacyRestricted", "$options": "i"}})
+    pu = await dm_paused_until()
+    lines = [f"✉️ *DM track* {VERSION} | {'PAUSED' if pu == float('inf') else ('breaker till ' + ist(pu)) if pu > now_ts() else 'running'} | {'hrs' if dm_in_hours() else 'off-hours'} ({Config.DM_ACTIVE_HOURS_IST} IST)",
+             f"today: sent {sent} · replied {replied} · joined {joined} · floods {floods}",
+             f"total: sent {tot_sent} · joined {tot_join} ({(tot_join * 100 // tot_sent) if tot_sent else 0}%) · pool left {pool}", ""]
+    async for a in db.accounts_pool.find({"roles": "dm"}, {"session_string": 0}).sort("account_id", 1):
+        lines.append(f"{STATE_ICON.get(a.get('state'), '•')} `{a['account_id']}` {a.get('state')} | dmT{a.get('dm_tier', 1)} {a.get('dm_daily', 0)}/{dm_cap(a)} | total {a.get('dm_total', 0)} → joined {a.get('dm_joined', 0)} | link {'✓' if a.get('dm_invite_link') else 'default'}")
+    return "\n".join(lines)
+
+
+# ==========================================================
 # ADMIN BOT
 # ==========================================================
 admin_client = None
@@ -1917,7 +2237,8 @@ async def build_status() -> str:
     lines = [f"📊 **Engine {VERSION}**",
              f"⏸ {'PAUSED' if await is_paused() else 'running'} | 🔌 breaker {ist(br) if br > now_ts() else 'off'} | 🕐 {'active hrs' if in_active_hours() else 'night'}",
              f"⚙️ pace {Config.PACE} | 📈 adds 24h: {today}/{Config.GLOBAL_MAX_ADDS_PER_DAY} | 📥 usable {await db.scraped_queue.count_documents({'status': 'pending', 'username': {'$nin': [None, '']}})} (pending {pending}) | ✅ total {await db.master_blacklist.count_documents({})} | 🚫 blocked {await db.blocked_users.count_documents({})}",
-             " ".join(f"{STATE_ICON.get(k, '•')}{k}:{v}" for k, v in sorted(counts.items())), ""]
+             " ".join(f"{STATE_ICON.get(k, '•')}{k}:{v}" for k, v in sorted(counts.items())),
+             f"✉️ DM today: sent {await dm_sent_today()} · joined {await db.events.count_documents({'kind': 'dm_joined', 't': {'$gt': ist_day_start_ts()}})}  (`dm` for detail)", ""]
     async for a in db.accounts_pool.find({}, {"session_string": 0}).sort("account_id", 1):
         st = a.get("state", "?")
         if a.get("duplicate"):
@@ -1936,6 +2257,9 @@ async def build_status() -> str:
         lock = f" 🔒" if a.get("locked_by") else ""
         adv = a.get("advocate") or {}
         advs = f" | 🧑‍⚖️{adv.get('attempts', 0)}" if adv.get("attempts") else ""
+        if "dm" in (a.get("roles") or []):
+            lines.append(f"{STATE_ICON.get(st, '•')} `{a['account_id']}` {st}{extra} | ✉️ dmT{a.get('dm_tier', 1)} {a.get('dm_daily', 0)}/{dm_cap(a)} → joined {a.get('dm_joined', 0)} | strikes {a.get('strikes', 0)}{lock}")
+            continue
         lines.append(f"{STATE_ICON.get(st, '•')} `{a['account_id']}` {st}{extra} | T{t} {a.get('daily_adds', 0)}/{Config.TIER_DAILY.get(t, 2)} | strikes {a.get('strikes', 0)}{advs}{lock}")
     return "\n".join(lines)
 
@@ -2118,13 +2442,51 @@ if admin_client:
                 for k, d in top:
                     lines.append(f"  {'🧪' if d.get('bad') else '•'} {k[:22]} {d['added']}/{d['tried']} = {int(d['rate'] * 100)}% · fl {d.get('floods', 0)} · lim {d.get('limits', 0)}")
                 await event.reply("\n".join(lines))
+        elif c == "dm":
+            sub = parts[1] if len(parts) > 1 else "status"
+            if sub == "status":
+                await event.reply(await build_dm_status())
+            elif sub == "pause":
+                await db.system_config.update_one({"_id": "config"}, {"$set": {"dm_paused": True}}, upsert=True)
+                await event.reply("⏸ DM track paused")
+            elif sub == "resume":
+                await db.system_config.update_one({"_id": "config"}, {"$set": {"dm_paused": False, "dm_paused_until": 0}}, upsert=True)
+                await event.reply("▶️ DM track resumed")
+            elif sub == "preview":
+                await event.reply(dm_render("Rahul", Config.DM_DEFAULT_LINK))
+            elif sub == "tier" and len(parts) == 4 and parts[3].isdigit():
+                r = await db.accounts_pool.update_one({"account_id": parts[2]}, {"$set": {"dm_tier": max(1, min(4, int(parts[3])))}})
+                await event.reply("✅ dm tier set" if r.matched_count else "❌ account nahi mila")
+            elif sub == "link" and len(parts) == 4:
+                r = await db.accounts_pool.update_one({"account_id": parts[2]}, {"$set": {"dm_invite_link": parts[3].replace("https://", "")}})
+                await event.reply("✅ link set" if r.matched_count else "❌ account nahi mila")
+            elif sub == "events":
+                lines = []
+                async for e in db.events.find({"kind": {"$regex": "^dm_"}}).sort("t", -1).limit(20):
+                    lines.append(f"{ist(e['t'])} {e['kind']} {e.get('acc', '')} {e.get('user_id', '')} {e.get('verdict', '')}{e.get('note', '')[:40] if e.get('note') else ''}")
+                await event.reply("\n".join(lines) or "koi dm event nahi")
+            else:
+                await event.reply("`dm` `dm pause` `dm resume` `dm preview` `dm events` `dm tier <id> <1-4>` `dm link <id> <t.me/+...>`")
+        elif c == "role" and len(parts) == 3 and parts[2] in ("add", "dm"):
+            acc_id = parts[1]
+            a = await db.accounts_pool.find_one({"account_id": acc_id}, {"roles": 1, "state": 1})
+            if not a:
+                await event.reply("❌ account nahi mila")
+            else:
+                upd = {"roles": [parts[2]], "last_used": now_ts(), "dm_last_used": now_ts()}   # 40 min cool-off dono track me
+                if parts[2] == "dm":
+                    upd.update({"dm_tier": 1, "dm_daily": 0, "dm_clean_since": 0})
+                await db.accounts_pool.update_one({"account_id": acc_id}, {"$set": upd})
+                await log_event("role", acc_id, note=parts[2])
+                await event.reply(f"✅ `{acc_id}` → role *{parts[2]}* ({a.get('state')})")
         elif c in ("help", "/start"):
             await event.reply("`status` `spamcheck` `events [n]` `pause` `resume` `breaker reset`\n"
                               "`revive <id>` `tier <id> <1-4>` `cap <n>` `pace safe|fast` `complain <id>` `delete <id>` `unlock`\n"
                               "`harvest` `harvest now` `channel add|remove|enable|reset|bad|ok <name>`  (bad/ok = source quarantine v5.9.3)\n"
                               "`blocked` `block <uid>` `unblock <uid>`  (DO-NOT-TOUCH list)\n"
                               "`quality` `quality min <0-100>`  (v5.9 target scoring)\n"
-                              "`mix` `mix 20,50,30` `mix quota <n>`  (v5.10/11 target mix + active/din quota)")
+                              "`mix` `mix 20,50,30` `mix quota <n>`  (v5.10/11 target mix + active/din quota)\n"
+                              "`dm` `dm pause|resume|preview|events` `dm tier <id> <n>` `dm link <id> <url>` `role <id> add|dm`  (v5.13 DM track)")
 
 
 # ==========================================================
@@ -2184,6 +2546,7 @@ async def delayed_engine_start():
             background_tasks.append(asyncio.create_task(harvester_engine()))
         if Config.INSTANCE_ROLE in ("both", "injector"):
             background_tasks.append(asyncio.create_task(injector_engine()))
+            background_tasks.append(asyncio.create_task(messenger_engine()))   # v5.13 DM track
             background_tasks.append(asyncio.create_task(health_loop()))
         background_tasks.append(asyncio.create_task(self_ping_loop()))
         await notify_admin(f"🚀 `{Config.INSTANCE_ID}` up — {VERSION} (role={Config.INSTANCE_ROLE}, cap {Config.GLOBAL_MAX_ADDS_PER_DAY}/day)")
@@ -2239,6 +2602,7 @@ async def health():
                 "active_quota": Config.ACTIVE_DAILY_QUOTA,
                 "tier_daily": Config.TIER_DAILY,
                 "unusable": await db.scraped_queue.count_documents({"status": "unusable"}),
+                "dm_sent_today": await dm_sent_today(), "dm_accounts": await db.accounts_pool.count_documents({"roles": "dm"}),
                 "paused": await is_paused(), "breaker": await breaker_active(), "instance": Config.INSTANCE_ID}
     except Exception as e:
         return {"ok": False, "error": str(e)}

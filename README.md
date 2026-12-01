@@ -8,6 +8,16 @@ Agri-exam students ko source channels se harvest karke target supergroup (`agriq
 
 ---
 
+## v5.13.0-dm (01 Dec 2026) — DM / invite-link track
+- Naya **messenger_engine**: `roles: ["dm"]` accounts privacy-restricted users (jo add nahi ho sakte, queue me `invalid/…privacy`) ko
+  ek **bilingual personal DM + per-account invite link** bhejte hain. Add-track se zero overlap: dm accounts na add karte hain na harvest.
+- Pace: dm_tier 1-4 = 8/12/16/25 DM per day, 1-3 per session, 6-12 min gap, 40 min same-account gap, 09-21 IST only. 3 clean days -> tier up.
+- Safety: PeerFlood/FloodWait -> SpamBot verdict -> wahi state machine (limited/flagged) + dm_tier-1; 2 DM floods/din -> DM track 24h pause.
+  Replies auto-read, admin ko forward (auto-reply kabhi nahi); "stop/nahi/no…" -> opt-out + permanent block. Ek user ko ek hi DM, follow-up nahi.
+- Tracking: per-account named invite link (admin rights ho to auto, warna `dm link`), 24h baad GetParticipant -> `dm_joined`; events dm_sent/dm_reply/dm_joined/dm_flood/dm_optout.
+- Bot: `dm` `dm pause|resume|preview|events` `dm tier <id> <n>` `dm link <id> <url>` `role <id> add|dm`. /health: dm_sent_today, dm_accounts.
+- Template LOCKED by user (01 Dec) — `Config.DM_TEMPLATE`; change sirf user approval se.
+
 ## 1. Architecture
 
 ```
