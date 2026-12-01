@@ -1,0 +1,34 @@
+name: DB Task (manual)
+# One-off maintenance: run a small python snippet against the shared Mongo with repo secrets (no secret leaves GitHub).
+on:
+  workflow_dispatch:
+    inputs:
+      script:
+        description: "python code (has: db, cl, os, time, json, ARG)"
+        required: true
+        type: string
+      arg:
+        description: "optional ARG string for the script"
+        required: false
+        default: ""
+        type: string
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: pip install -q "pymongo[srv]"
+      - name: run script
+        env:
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          ARG: ${{ inputs.arg }}
+          SCRIPT: ${{ inputs.script }}
+        run: |
+          python3 - <<'PY'
+          import os, time, json
+          from pymongo import MongoClient
+          cl = MongoClient(os.environ["MONGO_URI"], serverSelectionTimeoutMS=20000)
+          db = cl.get_default_database() if cl.get_default_database() is not None else cl["telegram_automation"]
+          ARG = os.environ.get("ARG", "")
+          exec(os.environ["SCRIPT"])
+          PY
