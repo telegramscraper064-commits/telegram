@@ -82,7 +82,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.13.0-dm"
+VERSION = "5.13.1-dm"
 
 
 class Config:
@@ -168,10 +168,31 @@ class Config:
     DM_DEFAULT_LINK = os.getenv("DM_DEFAULT_LINK", "t.me/agriquizworld")
     DM_OPTOUT_WORDS = ("stop", "nahi", "nhi", "no", "block", "mat", "unsubscribe", "spam", "report", "\u0928\u0939\u0940\u0902", "\u092e\u0924")
     # LOCKED by user 01 Dec 2026 — text change sirf user ki approval se. {name} = first name, {link} = per-account invite link.
-    DM_TEMPLATE = ("{name} \u091c\u0940 \u0928\u092e\u0938\u094d\u0924\u0947,\n"
-                   "\u0905\u0917\u0930 \u0906\u092a Agri Supervisor / AFO / ICAR / other agriculture exam \u0915\u0940 \u0924\u0948\u092f\u093e\u0930\u0940 \u092e\u0947\u0902 \u0939\u0948\u0902 \u0924\u094b \u092f\u0939 free quiz group \u0926\u0947\u0916 \u0932\u0940\u091c\u093f\u090f \u2013 \u0930\u094b\u091c\u093c PYQ\u2011based quiz, answer key \u0914\u0930 trick.\n\n"
-                   "Hello {name}, if you're preparing for Agri Supervisor / other agriculture exam / AFO / ICAR, check this free quiz group \u2013 daily PYQ\u2011based quiz, answer key & tricks.\n\n"
-                   "\U0001F449 {link}")
+    # v5.13.1: 4 templates x 3 greetings → rotation (user approved 01 Dec). Wording change sirf user approval se.
+    DM_GREETINGS = [("{name} जी नमस्ते,", "Hello {name},"),
+                    ("नमस्ते {name} जी,", "Hi {name},"),
+                    ("{name} जी, नमस्कार 🙏", "Dear {name},")]
+    DM_TEMPLATES = [
+        # T1 (original locked)
+        "{g_hi}\nअगर आप Agri Supervisor / AFO / ICAR / other agriculture exam की तैयारी में हैं तो यह free quiz group देख लीजिए – रोज़ PYQ‑based quiz, answer key और trick.\n\n"
+        "{g_en} if you're preparing for Agri Supervisor / other agriculture exam / AFO / ICAR, check this free quiz group – daily PYQ‑based quiz, answer key & tricks.\n\n"
+        "👉 {link}",
+        # T2 exam-focused
+        "{g_hi}\nAgri Supervisor / AFO / ICAR की तैयारी चल रही है? रोज़ के PYQ‑based quiz, answer key और short tricks के लिए हमारा free Telegram group join कीजिए।\n\n"
+        "{g_en} preparing for Agri Supervisor / AFO / ICAR? Join our free Telegram group for daily PYQ‑based quizzes, answer keys and short tricks.\n\n"
+        "👉 {link}",
+        # T3 result-based
+        "{g_hi}\nAgri Quiz World से इस साल के पेपर में बहुत सारे सवाल सीधे मिले – Cane Supervisor 53/65, Rajasthan Agri Supervisor 60/62। अगर आप भी agriculture exam दे रहे हैं तो free quiz group ज़रूर देखें।\n\n"
+        "{g_en} many questions from this year's papers came straight from Agri Quiz World – Cane Supervisor 53/65, Rajasthan Agri Supervisor 60/62. If you're preparing for any agriculture exam, do check the free quiz group.\n\n"
+        "👉 {link}",
+        # T4 friendly
+        "{g_hi}\nमैं भी agriculture exams की तैयारी कर रहा हूँ। एक free Telegram group है जहाँ रोज़ quiz, PYQ और answer key मिलती है – आपको भी useful लगेगा।\n\n"
+        "{g_en} I'm also preparing for agriculture exams. There's a free Telegram group with daily quizzes, PYQs and answer keys – thought it might help you too.\n\n"
+        "👉 {link}",
+    ]
+    DM_TEMPLATE = DM_TEMPLATES[0]
+    # v5.13.1: DM ke 1-3 min baad chat sirf apni side se delete (revoke=False) — chat list saaf rahe. Reply aa gaya ho to delete NAHI.
+    DM_DELETE_AFTER = (60, 180)
     # v5.10 recovery: limit clear hone pe tier wahi (limit pe pehle hi -1 ho chuka) — T1 reset sirf flagged/repeat-offender
     #   (2+ limits in REPEAT_WINDOW_DAYS). Pehle: har clear → T1 + 3 din probation → T4 wapas 3 hafte = ~10 adds/din loss.
     REPEAT_WINDOW_DAYS = 30
@@ -1972,9 +1993,26 @@ async def dm_invite_link(client: TelegramClient, acc: str, account: dict, target
         return Config.DM_DEFAULT_LINK
 
 
-def dm_render(name: str, link: str) -> str:
+def dm_render(name: str, link: str, ti: int | None = None, gi: int | None = None) -> str:
+    """Template x greeting rotation (random) — har DM thoda alag dikhe."""
     name = (name or "").strip().split(" ")[0][:24] or "Student"
-    return Config.DM_TEMPLATE.format(name=name, link=link)
+    tpl = Config.DM_TEMPLATES[ti if ti is not None else random.randrange(len(Config.DM_TEMPLATES))]
+    g_hi, g_en = Config.DM_GREETINGS[gi if gi is not None else random.randrange(len(Config.DM_GREETINGS))]
+    return tpl.format(g_hi=g_hi.format(name=name), g_en=g_en.format(name=name), link=link)
+
+
+async def dm_cleanup_chat(client: TelegramClient, user, acc: str, uid: int):
+    """Send ke 1-3 min baad: agar user ne reply nahi kiya to chat SIRF apni side se delete (revoke=False → dusri taraf message rahta hai)."""
+    try:
+        await asyncio.sleep(rnd(Config.DM_DELETE_AFTER))
+        msgs = await client.get_messages(user, limit=5)
+        if any(not m.out for m in msgs):
+            logger.info(f"[dm {acc}] {uid} replied already → chat rakha")
+            return
+        await client.delete_dialog(user, revoke=False)
+        logger.info(f"🧹 [dm {acc}] chat {uid} apni side se delete")
+    except Exception as e:
+        logger.info(f"[dm] cleanup {acc}/{uid}: {type(e).__name__}: {e}")
 
 
 async def dm_handle_flood(client: TelegramClient, acc: str, code: str) -> str:
@@ -2114,8 +2152,10 @@ async def dm_session(client: TelegramClient, acc: str, account: dict) -> tuple[i
         await db.accounts_pool.update_one({"account_id": acc}, {"$inc": {"dm_daily": 1, "dm_total": 1}, "$set": {"dm_last_used": now_ts()}})
         await log_event("dm_sent", acc, user_id=uid, lane=lane)
         logger.info(f"✉️ [dm {acc} T{tier}] sent → {uid} @{doc.get('username')} [{lane}] ({done}/{todo})")
+        t0 = now_ts()
+        await dm_cleanup_chat(client, user, acc, uid)       # 1-3 min baad apni side se chat delete
         if done < todo:
-            await asyncio.sleep(rnd(Config.DM_IN_SESSION_GAP))
+            await asyncio.sleep(max(30, rnd(Config.DM_IN_SESSION_GAP) - (now_ts() - t0)))
     return done, "ok" if done else "no_dm"
 
 
@@ -2453,7 +2493,8 @@ if admin_client:
                 await db.system_config.update_one({"_id": "config"}, {"$set": {"dm_paused": False, "dm_paused_until": 0}}, upsert=True)
                 await event.reply("▶️ DM track resumed")
             elif sub == "preview":
-                await event.reply(dm_render("Rahul", Config.DM_DEFAULT_LINK))
+                for i in range(len(Config.DM_TEMPLATES)):
+                    await event.reply(f"T{i+1}:\n" + dm_render("Rahul", Config.DM_DEFAULT_LINK, ti=i, gi=i % len(Config.DM_GREETINGS)))
             elif sub == "tier" and len(parts) == 4 and parts[3].isdigit():
                 r = await db.accounts_pool.update_one({"account_id": parts[2]}, {"$set": {"dm_tier": max(1, min(4, int(parts[3])))}})
                 await event.reply("✅ dm tier set" if r.matched_count else "❌ account nahi mila")

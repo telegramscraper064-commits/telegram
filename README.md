@@ -8,6 +8,11 @@ Agri-exam students ko source channels se harvest karke target supergroup (`agriq
 
 ---
 
+## v5.13.1-dm (01 Dec 2026)
+- DM templates: 4 templates x 3 greetings random rotation (user approved). `dm preview` = chaaron dikhata hai.
+- Send ke 1-3 min baad chat **sirf apni side se** delete (`delete_dialog(revoke=False)`) — chat list saaf, receiver ke paas message rahta hai.
+  Reply aa chuka ho to delete nahi; reply chats kabhi delete nahi hote.
+
 ## v5.13.0-dm (01 Dec 2026) — DM / invite-link track
 - Naya **messenger_engine**: `roles: ["dm"]` accounts privacy-restricted users (jo add nahi ho sakte, queue me `invalid/…privacy`) ko
   ek **bilingual personal DM + per-account invite link** bhejte hain. Add-track se zero overlap: dm accounts na add karte hain na harvest.
