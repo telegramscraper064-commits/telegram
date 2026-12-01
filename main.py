@@ -65,7 +65,9 @@ from telethon.tl.types import (InputPeerUser, InputUser, User, UserStatusOnline,
 from telethon.tl.functions.users import GetUsersRequest, GetFullUserRequest
 from telethon.tl.functions.channels import InviteToChannelRequest, JoinChannelRequest, GetParticipantRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest, ExportChatInviteRequest
-from telethon.tl.functions.contacts import UnblockRequest
+from telethon.tl.functions.contacts import UnblockRequest, ImportContactsRequest
+from telethon.tl.types import InputPhoneContact
+import warmup_talk
 from telethon.errors import (
     FloodWaitError, PeerFloodError, UserPrivacyRestrictedError, UserNotMutualContactError,
     UserAlreadyParticipantError, UserChannelsTooMuchError, UserKickedError, UserBannedInChannelError,
@@ -82,7 +84,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.13.1-dm"
+VERSION = "5.14.0-warmup"
 
 
 class Config:
@@ -193,6 +195,12 @@ class Config:
     DM_TEMPLATE = DM_TEMPLATES[0]
     # v5.13.1: DM ke 1-3 min baad chat sirf apni side se delete (revoke=False) — chat list saaf rahe. Reply aa gaya ho to delete NAHI.
     DM_DELETE_AFTER = (60, 180)
+    # ---- v5.14 WARM-UP (naye accounts: 7 din educational chat partner ke saath + 1 channel/din join, phir add-track) ----
+    WARMUP_DAYS = int(os.getenv("WARMUP_DAYS", "7"))
+    WARMUP_ACTIVE_HOURS_IST = os.getenv("WARMUP_ACTIVE_HOURS_IST", "9-21")
+    WARMUP_SESSIONS_PER_DAY = 3                 # ~subah / dopahar / shaam
+    WARMUP_SESSION_GAP = (2 * 3600, 4 * 3600)   # sessions ke beech
+    WARMUP_LINE_GAP = (20, 110)                 # ek message se agle tak (padhna + type karna)
     # v5.10 recovery: limit clear hone pe tier wahi (limit pe pehle hi -1 ho chuka) — T1 reset sirf flagged/repeat-offender
     #   (2+ limits in REPEAT_WINDOW_DAYS). Pehle: har clear → T1 + 3 din probation → T4 wapas 3 hafte = ~10 adds/din loss.
     REPEAT_WINDOW_DAYS = 30
@@ -387,6 +395,7 @@ async def heartbeat(loop_name: str, **extra):
 # ==========================================================
 STATE_ACTIVE, STATE_RESTING, STATE_LIMITED, STATE_FLAGGED, STATE_PROBATION, STATE_DEAD = \
     "active", "resting", "limited", "flagged", "probation", "session_dead"
+STATE_WARMING = "warming"      # v5.14: warm-up me — na add, na harvest, na DM
 ADD_CAPABLE = (STATE_ACTIVE, STATE_PROBATION, STATE_RESTING)     # resting -> rest_until pass hone pe
 HARVEST_CAPABLE = (STATE_ACTIVE, STATE_PROBATION, STATE_RESTING, STATE_LIMITED, STATE_FLAGGED)
 
@@ -896,7 +905,7 @@ async def health_sweep():
         Config.apply_pace(want, want_cap)
         logger.info(f"⚙️ pace={Config.PACE} | {Config.ADDS_PER_SESSION}/session | daily {Config.TIER_DAILY} | cap {Config.GLOBAL_MAX_ADDS_PER_DAY}")
     now = now_ts()
-    q = {"state": {"$nin": [STATE_DEAD]}, "duplicate": {"$ne": True}, "$or": [
+    q = {"state": {"$nin": [STATE_DEAD, STATE_WARMING]}, "duplicate": {"$ne": True}, "$or": [   # warming: SpamBot sirf graduation pe
         {"state": STATE_LIMITED, "limited_until": {"$lte": now}},
         {"state": STATE_FLAGGED, "flagged_recheck_at": {"$lte": now}},
         {"spambot_checked_at": {"$exists": False}},
@@ -2234,6 +2243,218 @@ async def build_dm_status() -> str:
 
 # ==========================================================
 # ADMIN BOT
+# =====================================================================================
+# WARM-UP TRACK (v5.14) — naya account 7 din "insaan" jaisa: partner se padhai ki baat, roz 1 channel join, group padhna
+# =====================================================================================
+def warmup_in_hours() -> bool:
+    try:
+        a, b = (int(x) for x in Config.WARMUP_ACTIVE_HOURS_IST.split("-"))
+    except Exception:
+        a, b = 9, 21
+    return a <= datetime.now(Config.IST).hour < b
+
+
+async def warmup_ensure_contacts(ca: TelegramClient, cb: TelegramClient, a: dict, b: dict):
+    """Dono ek-dusre ke contacts me (limited account bhi contact ko message kar sakta hai)."""
+    for cli, other in ((ca, b), (cb, a)):
+        ph = (other.get("phone") or "").lstrip("+")
+        if not ph:
+            continue
+        try:
+            await cli(ImportContactsRequest([InputPhoneContact(client_id=random.randint(1, 1 << 30), phone="+" + ph,
+                                                               first_name=other.get("first_name") or other.get("name") or "Friend", last_name="")]))
+        except Exception as e:
+            logger.info(f"[warmup] import contact: {type(e).__name__}")
+
+
+async def warmup_join_one(client: TelegramClient, acc: str, joined: list):
+    """Roz ek naya channel (source list se) — sabse pehle target group."""
+    cfg = await db.system_config.find_one({"_id": "config"}) or {}
+    cands = [Config.TARGET_GROUP.strip().lstrip("@")] + [c.lstrip("@") for c in cfg.get("source_channels", [])]
+    for ch in cands:
+        if ch in joined or not ch:
+            continue
+        try:
+            if ch == Config.TARGET_GROUP.strip().lstrip("@"):
+                ent = await join_target(client)
+            else:
+                ent = await client.get_entity(ch)
+                await client(JoinChannelRequest(ent))
+            await asyncio.sleep(random.uniform(5, 15))
+            try:
+                await client.send_read_acknowledge(ent)
+            except Exception:
+                pass
+            await db.accounts_pool.update_one({"account_id": acc}, {"$addToSet": {"warmup_joined": ch}})
+            logger.info(f"[warmup {acc}] joined {ch}")
+            return ch
+        except FloodWaitError as e:
+            logger.info(f"[warmup {acc}] join floodwait {e.seconds}")
+            return None
+        except Exception as e:
+            logger.info(f"[warmup {acc}] join {ch}: {type(e).__name__}")
+            await db.accounts_pool.update_one({"account_id": acc}, {"$addToSet": {"warmup_joined": ch}})   # skip permanently
+    return None
+
+
+async def warmup_read_target(client: TelegramClient):
+    """Group kholke padhna (read ack) — passive activity."""
+    try:
+        ent = await client.get_entity(Config.TARGET_GROUP.strip())
+        await client.get_messages(ent, limit=20)
+        await asyncio.sleep(random.uniform(10, 40))
+        await client.send_read_acknowledge(ent)
+    except Exception:
+        pass
+
+
+async def warmup_graduate(client: TelegramClient, a: dict):
+    """Warm-up khatam → SpamBot clean? → add-track (probation T1). Nahi to +3 din."""
+    acc = a["account_id"]
+    info = await ask_spambot(client)
+    if info["verdict"] == "ok":
+        await db.accounts_pool.update_one({"account_id": acc}, {
+            "$set": {"roles": ["add"], "tier": 1, "strikes": 0, "clean_since": now_ts(), "daily_adds": 0,
+                     "probation_until": now_ts() + Config.PROBATION_DAYS * 86400, "last_used": now_ts(),
+                     "spambot_text": info["text"], "spambot_checked_at": now_ts()},
+            "$unset": {"warmup_next_at": "", "warmup_partner": ""}})
+        await set_state(acc, STATE_PROBATION, "warm-up done, spambot clean")
+        await log_event("warmup_done", acc, verdict="ok")
+        await notify_admin(f"🎓 `{acc}` ({a.get('name')}) warm-up poora — SpamBot clean → *add track* (T1, probation {Config.PROBATION_DAYS}d)")
+        return True
+    await db.accounts_pool.update_one({"account_id": acc}, {"$set": {"warmup_until": now_ts() + 3 * 86400, "spambot_text": info["text"], "spambot_checked_at": now_ts()}})
+    await log_event("warmup_extend", acc, verdict=info["verdict"])
+    await notify_admin(f"⏳ `{acc}` ({a.get('name')}) warm-up ke baad bhi SpamBot: *{info['verdict']}* → 3 din aur warm-up.\n{info['text'][:200]}")
+    return False
+
+
+async def warmup_session(ca: TelegramClient, cb: TelegramClient, a: dict, b: dict):
+    acc = a["account_id"]
+    if not a.get("warmup_contacts_ok"):
+        await warmup_ensure_contacts(ca, cb, a, b)
+        await db.accounts_pool.update_one({"account_id": acc}, {"$set": {"warmup_contacts_ok": True}})
+        await asyncio.sleep(random.uniform(20, 60))
+    ea = await cb.get_entity("+" + (a.get("phone") or "").lstrip("+")) if a.get("phone") else await cb.get_input_entity(a["tg_user_id"])
+    eb = await ca.get_entity("+" + (b.get("phone") or "").lstrip("+")) if b.get("phone") else await ca.get_input_entity(b["tg_user_id"])
+    lines = warmup_talk.build_session(int(a.get("warmup_thread_idx", 0) or 0))
+    sent = 0
+    for who, text in lines:
+        cli, peer, reader, rpeer = (ca, eb, cb, ea) if who == "A" else (cb, ea, ca, eb)
+        try:
+            await cli.action(peer, "typing")
+            await asyncio.sleep(min(25, 2 + len(text) / 9))
+            await cli.send_message(peer, text)
+            sent += 1
+            await asyncio.sleep(random.uniform(4, 20))
+            try:
+                await reader.send_read_acknowledge(rpeer)
+            except Exception:
+                pass
+            await asyncio.sleep(rnd(Config.WARMUP_LINE_GAP))
+        except FloodWaitError as e:
+            logger.info(f"[warmup {acc}] floodwait {e.seconds}")
+            break
+        except Exception as e:
+            logger.info(f"[warmup {acc}] line: {type(e).__name__}: {e}")
+            break
+    return sent
+
+
+async def warmup_engine():
+    logger.info("🌱 Warm-up engine started")
+    while is_engine_running:
+        try:
+            await heartbeat("warmup")
+            if not warmup_in_hours() or await is_paused():
+                await asyncio.sleep(900)
+                continue
+            now = now_ts()
+            a = await claim_account({"state": STATE_WARMING, "warmup_next_at": {"$not": {"$gt": now}}}, "warmup_next_at")
+            if not a:
+                await asyncio.sleep(600)
+                continue
+            acc = a["account_id"]
+            hb = asyncio.create_task(lock_heartbeat(acc))
+            b = None
+            ca = make_client(a["session_string"], acc)
+            cb = None
+            try:
+                await ca.connect()
+                if not await ca.is_user_authorized():
+                    await mark_session_dead(acc, "unauthorized")
+                    continue
+                # graduation?
+                if a.get("warmup_until", 0) and now >= a["warmup_until"]:
+                    if await warmup_graduate(ca, a):
+                        continue
+                day_key = datetime.now(Config.IST).strftime("%Y-%m-%d")
+                if a.get("warmup_day_key") != day_key:
+                    await db.accounts_pool.update_one({"account_id": acc}, {"$set": {"warmup_day_key": day_key, "warmup_today": 0, "warmup_joined_today": False}})
+                    a["warmup_today"], a["warmup_joined_today"] = 0, False
+                if int(a.get("warmup_today", 0) or 0) >= Config.WARMUP_SESSIONS_PER_DAY:
+                    nxt = ist_day_start_ts() + 86400 + 9 * 3600 + random.randint(0, 3600)
+                    await db.accounts_pool.update_one({"account_id": acc}, {"$set": {"warmup_next_at": nxt}})
+                    continue
+                # 1) passive: group padho ; 2) roz 1 join
+                await warmup_read_target(ca)
+                if not a.get("warmup_joined_today"):
+                    if await warmup_join_one(ca, acc, a.get("warmup_joined", []) or []):
+                        await db.accounts_pool.update_one({"account_id": acc}, {"$set": {"warmup_joined_today": True}})
+                # 3) partner conversation
+                sent = 0
+                pid = a.get("warmup_partner")
+                if pid:
+                    b = await claim_account({"account_id": pid, "state": {"$ne": STATE_DEAD}}, "last_used")
+                    if b:
+                        cb = make_client(b["session_string"], pid)
+                        await cb.connect()
+                        if await cb.is_user_authorized():
+                            sent = await warmup_session(ca, cb, a, b)
+                        else:
+                            logger.warning(f"[warmup] partner {pid} unauthorized")
+                    else:
+                        logger.info(f"[warmup] partner {pid} busy — baad me")
+                nxt = now_ts() + rnd(Config.WARMUP_SESSION_GAP) if (sent or not pid) else now_ts() + 1800
+                upd = {"warmup_next_at": nxt, "last_outcome": f"warmup:{sent}msgs"}
+                inc = {"warmup_msgs": sent}
+                if sent:
+                    upd["warmup_thread_idx"] = int(a.get("warmup_thread_idx", 0) or 0) + 1
+                    inc["warmup_today"] = 1
+                await db.accounts_pool.update_one({"account_id": acc}, {"$set": upd, "$inc": inc})
+                await log_event("warmup", acc, note=f"{sent} msgs")
+                logger.info(f"🌱 [warmup {acc}] session: {sent} msgs, next {datetime.fromtimestamp(nxt, Config.IST).strftime('%H:%M')}")
+            except DEAD_SESSION_ERRORS as e:
+                await mark_session_dead(acc, type(e).__name__)
+            except Exception as e:
+                logger.error(f"⚠️ warmup {acc}: {type(e).__name__}: {e}")
+                await db.accounts_pool.update_one({"account_id": acc}, {"$set": {"warmup_next_at": now_ts() + 3600}})
+            finally:
+                hb.cancel()
+                for cli in (ca, cb):
+                    try:
+                        if cli:
+                            await cli.disconnect()
+                    except Exception:
+                        pass
+                await release_account(acc)
+                if b:
+                    await release_account(b["account_id"])
+            await asyncio.sleep(random.uniform(60, 180))
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error(f"warmup loop: {type(e).__name__}: {e}")
+            await asyncio.sleep(300)
+
+
+async def build_warmup_status() -> str:
+    rows = []
+    async for a in db.accounts_pool.find({"state": STATE_WARMING}, {"_id": 0, "session_string": 0}):
+        left = max(0, (a.get("warmup_until", 0) - now_ts()) / 86400)
+        rows.append(f"🌱 `{a['account_id']}` {a.get('name', '')} | partner `{a.get('warmup_partner', '-')}` | aaj {a.get('warmup_today', 0)}/{Config.WARMUP_SESSIONS_PER_DAY} sessions, total {a.get('warmup_msgs', 0)} msgs | joined {len(a.get('warmup_joined', []) or [])} | {left:.1f} din baaki | next {datetime.fromtimestamp(a.get('warmup_next_at', 0) or 0, Config.IST).strftime('%d %b %H:%M')}")
+    return "\n".join(rows) or "koi account warm-up me nahi"
+
+
 # ==========================================================
 admin_client = None
 if Config.BOT_TOKEN and Config.ENABLE_ADMIN_BOT and Config.API_ID and Config.API_HASH:
@@ -2278,6 +2499,7 @@ async def build_status() -> str:
              f"⏸ {'PAUSED' if await is_paused() else 'running'} | 🔌 breaker {ist(br) if br > now_ts() else 'off'} | 🕐 {'active hrs' if in_active_hours() else 'night'}",
              f"⚙️ pace {Config.PACE} | 📈 adds 24h: {today}/{Config.GLOBAL_MAX_ADDS_PER_DAY} | 📥 usable {await db.scraped_queue.count_documents({'status': 'pending', 'username': {'$nin': [None, '']}})} (pending {pending}) | ✅ total {await db.master_blacklist.count_documents({})} | 🚫 blocked {await db.blocked_users.count_documents({})}",
              " ".join(f"{STATE_ICON.get(k, '•')}{k}:{v}" for k, v in sorted(counts.items())),
+             f"🌱 warm-up: {await db.accounts_pool.count_documents({'state': STATE_WARMING})} account(s)  (`warmup` for detail)",
              f"✉️ DM today: sent {await dm_sent_today()} · joined {await db.events.count_documents({'kind': 'dm_joined', 't': {'$gt': ist_day_start_ts()}})}  (`dm` for detail)", ""]
     async for a in db.accounts_pool.find({}, {"session_string": 0}).sort("account_id", 1):
         st = a.get("state", "?")
@@ -2508,6 +2730,26 @@ if admin_client:
                 await event.reply("\n".join(lines) or "koi dm event nahi")
             else:
                 await event.reply("`dm` `dm pause` `dm resume` `dm preview` `dm events` `dm tier <id> <1-4>` `dm link <id> <t.me/+...>`")
+        elif c == "warmup":
+            # warmup | warmup <id> <partner_id> [days] | warmup stop <id>
+            if len(parts) == 1:
+                await event.reply(await build_warmup_status())
+            elif parts[1] == "stop" and len(parts) == 3:
+                await db.accounts_pool.update_one({"account_id": parts[2]}, {"$set": {"roles": ["add"], "tier": 1, "probation_until": now_ts() + Config.PROBATION_DAYS * 86400}, "$unset": {"warmup_next_at": ""}})
+                await set_state(parts[2], STATE_PROBATION, "warm-up stopped by admin")
+                await event.reply(f"✅ `{parts[2]}` warm-up band → probation T1")
+            elif len(parts) >= 3:
+                acc_id, pid = parts[1], parts[2]
+                days = int(parts[3]) if len(parts) > 3 else Config.WARMUP_DAYS
+                if not await db.accounts_pool.find_one({"account_id": acc_id}) or not await db.accounts_pool.find_one({"account_id": pid}):
+                    await event.reply("❌ account/partner pool me nahi")
+                else:
+                    await db.accounts_pool.update_one({"account_id": acc_id}, {"$set": {"roles": ["warmup"], "warmup_partner": pid, "warmup_until": now_ts() + days * 86400,
+                                                                                        "warmup_next_at": now_ts(), "warmup_today": 0, "warmup_thread_idx": 0}})
+                    await set_state(acc_id, STATE_WARMING, f"warm-up {days}d with {pid}")
+                    await event.reply(f"🌱 `{acc_id}` warm-up {days} din, partner `{pid}`")
+            else:
+                await event.reply("`warmup` `warmup <id> <partner_id> [days]` `warmup stop <id>`")
         elif c == "role" and len(parts) == 3 and parts[2] in ("add", "dm"):
             acc_id = parts[1]
             a = await db.accounts_pool.find_one({"account_id": acc_id}, {"roles": 1, "state": 1})
@@ -2527,7 +2769,8 @@ if admin_client:
                               "`blocked` `block <uid>` `unblock <uid>`  (DO-NOT-TOUCH list)\n"
                               "`quality` `quality min <0-100>`  (v5.9 target scoring)\n"
                               "`mix` `mix 20,50,30` `mix quota <n>`  (v5.10/11 target mix + active/din quota)\n"
-                              "`dm` `dm pause|resume|preview|events` `dm tier <id> <n>` `dm link <id> <url>` `role <id> add|dm`  (v5.13 DM track)")
+                              "`dm` `dm pause|resume|preview|events` `dm tier <id> <n>` `dm link <id> <url>` `role <id> add|dm`  (v5.13 DM track)\n"
+                              "`warmup` `warmup <id> <partner> [days]` `warmup stop <id>`  (v5.14 naye account ka warm-up)")
 
 
 # ==========================================================
@@ -2588,6 +2831,7 @@ async def delayed_engine_start():
         if Config.INSTANCE_ROLE in ("both", "injector"):
             background_tasks.append(asyncio.create_task(injector_engine()))
             background_tasks.append(asyncio.create_task(messenger_engine()))   # v5.13 DM track
+            background_tasks.append(asyncio.create_task(warmup_engine()))      # v5.14 warm-up track
             background_tasks.append(asyncio.create_task(health_loop()))
         background_tasks.append(asyncio.create_task(self_ping_loop()))
         await notify_admin(f"🚀 `{Config.INSTANCE_ID}` up — {VERSION} (role={Config.INSTANCE_ROLE}, cap {Config.GLOBAL_MAX_ADDS_PER_DAY}/day)")
@@ -2644,6 +2888,7 @@ async def health():
                 "tier_daily": Config.TIER_DAILY,
                 "unusable": await db.scraped_queue.count_documents({"status": "unusable"}),
                 "dm_sent_today": await dm_sent_today(), "dm_accounts": await db.accounts_pool.count_documents({"roles": "dm"}),
+                "warming": await db.accounts_pool.count_documents({"state": STATE_WARMING}),
                 "paused": await is_paused(), "breaker": await breaker_active(), "instance": Config.INSTANCE_ID}
     except Exception as e:
         return {"ok": False, "error": str(e)}

@@ -8,6 +8,12 @@ Agri-exam students ko source channels se harvest karke target supergroup (`agriq
 
 ---
 
+## v5.14.0-warmup (01 Dec 2026) — naye account ka warm-up track
+- `state: warming` + `roles: ["warmup"]`: 7 din tak account insaan jaisa chalta hai — roz 3 sessions me partner account se padhai (agri-exam) ki
+  Hinglish baatcheet (`warmup_talk.py`, 14 threads, random opener/closer), roz 1 channel join (pehle target group, fir source list), group padhna.
+- Add/harvest/DM/health-sweep sab warming ko ignore karte hain. Warm-up khatam → SpamBot clean to *add track* (probation T1), warna +3 din aur admin ko note.
+- Bot: `warmup` `warmup <id> <partner> [days]` `warmup stop <id>`. /health: `warming`.
+
 ## v5.13.1-dm (01 Dec 2026)
 - DM templates: 4 templates x 3 greetings random rotation (user approved). `dm preview` = chaaron dikhata hai.
 - Send ke 1-3 min baad chat **sirf apni side se** delete (`delete_dialog(revoke=False)`) — chat list saaf, receiver ke paas message rahta hai.
