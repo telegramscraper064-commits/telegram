@@ -84,7 +84,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.14.1-warmup"
+VERSION = "5.14.2-adminbot-fix"
 
 
 class Config:
@@ -2538,12 +2538,21 @@ async def build_status() -> str:
     return "\n".join(lines)
 
 
+def _parse_admin_command(raw_text: str) -> list[str]:
+    """Plain text, /command, /command@botusername — sab normalize karke same handler me laaye."""
+    tokens = (raw_text or "").strip().split()
+    if not tokens:
+        return []
+    command = tokens[0].split("@", 1)[0].lstrip("/").lower()
+    return [command] + [token.lower() for token in tokens[1:]]
+
+
 if admin_client:
     @admin_client.on(events.NewMessage(incoming=True))
     async def admin_handler(event):
         if not await _is_admin(event):
             return
-        parts = (event.raw_text or "").strip().lower().split()
+        parts = _parse_admin_command(event.raw_text or "")
         if not parts:
             return
         c = parts[0]
@@ -2651,17 +2660,21 @@ if admin_client:
             async for b in db.blocked_users.find().sort("blocked_at", -1).limit(15):
                 rows.append(f"🚫 `{b['user_id']}` @{b.get('username') or '-'} | {b.get('reason', '')} | by {b.get('blocked_by', '')} | {ist(b.get('blocked_at', 0))}")
             await event.reply(f"🚫 *DO-NOT-TOUCH list: {n} users*\n" + ("\n".join(rows) if rows else "_khaali_"))
-        elif c.startswith("block "):
+        elif c == "block":
             try:
-                uid = int(c.split()[1])
+                if len(parts) != 2:
+                    raise ValueError("usage")
+                uid = int(parts[1])
                 await db.blocked_users.update_one({"user_id": uid}, {"$setOnInsert": {"user_id": uid, "blocked_at": now_ts(), "blocked_by": "admin", "reason": "manual"}, "$inc": {"hits": 1}}, upsert=True)
                 await db.scraped_queue.update_one({"user_id": uid}, {"$set": {"status": "blocked", "reason": "manual"}})
                 await event.reply(f"🚫 `{uid}` blocked — koi account touch nahi karega")
             except Exception:
                 await event.reply("usage: `block <user_id>`")
-        elif c.startswith("unblock "):
+        elif c == "unblock":
             try:
-                uid = int(c.split()[1])
+                if len(parts) != 2:
+                    raise ValueError("usage")
+                uid = int(parts[1])
                 r = await db.blocked_users.delete_one({"user_id": uid})
                 await db.scraped_queue.update_one({"user_id": uid, "status": "blocked"}, {"$set": {"status": "pending"}, "$unset": {"reason": ""}})
                 await event.reply(f"✅ `{uid}` unblocked ({r.deleted_count})")
@@ -2774,8 +2787,8 @@ if admin_client:
                 await db.accounts_pool.update_one({"account_id": acc_id}, {"$set": upd})
                 await log_event("role", acc_id, note=parts[2])
                 await event.reply(f"✅ `{acc_id}` → role *{parts[2]}* ({a.get('state')})")
-        elif c in ("help", "/start"):
-            await event.reply("`status` `spamcheck` `events [n]` `pause` `resume` `breaker reset`\n"
+        elif c in ("help", "start"):
+            await event.reply("`status` or `/status` · `spamcheck` `events [n]` `pause` `resume` `breaker reset`\n"
                               "`revive <id>` `tier <id> <1-4>` `cap <n>` `pace safe|fast` `complain <id>` `delete <id>` `unlock`\n"
                               "`harvest` `harvest now` `channel add|remove|enable|reset|bad|ok <name>`  (bad/ok = source quarantine v5.9.3)\n"
                               "`blocked` `block <uid>` `unblock <uid>`  (DO-NOT-TOUCH list)\n"
@@ -2901,6 +2914,8 @@ async def health():
                 "unusable": await db.scraped_queue.count_documents({"status": "unusable"}),
                 "dm_sent_today": await dm_sent_today(), "dm_accounts": await db.accounts_pool.count_documents({"roles": "dm"}),
                 "warming": await db.accounts_pool.count_documents({"state": STATE_WARMING}),
+                "admin_bot_configured": bool(admin_client),
+                "admin_bot_connected": bool(admin_client and admin_client.is_connected()),
                 "paused": await is_paused(), "breaker": await breaker_active(), "instance": Config.INSTANCE_ID}
     except Exception as e:
         return {"ok": False, "error": str(e)}

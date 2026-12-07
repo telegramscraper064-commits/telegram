@@ -8,6 +8,11 @@ Agri-exam students ko source channels se harvest karke target supergroup (`agriq
 
 ---
 
+## v5.14.2-adminbot-fix — Telegram admin bot command fix
+- Admin bot accepts plain commands and Telegram slash forms (`/status`, `/status@krishnascrapper_bot`, `/help`, `/start`).
+- Fixed `block <uid>` / `unblock <uid>` parser; both previously never matched after tokenization.
+- `/health` exposes only safe booleans: `admin_bot_configured`, `admin_bot_connected` (no token).
+
 ## v5.14.0-warmup (01 Dec 2026) — naye account ka warm-up track
 - `state: warming` + `roles: ["warmup"]`: 7 din tak account insaan jaisa chalta hai — roz 3 sessions me partner account se padhai (agri-exam) ki
   Hinglish baatcheet (`warmup_talk.py`, 14 threads, random opener/closer), roz 1 channel join (pehle target group, fir source list), group padhna.
