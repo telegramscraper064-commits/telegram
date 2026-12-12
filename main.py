@@ -84,7 +84,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.14.2-adminbot-fix"
+VERSION = "5.14.3-status-names"
 
 
 class Config:
@@ -2498,14 +2498,37 @@ STATE_ICON = {STATE_ACTIVE: "🟢", STATE_PROBATION: "🟡", STATE_RESTING: "�
               STATE_FLAGGED: "🚩", STATE_DEAD: "💀"}
 
 
+def _status_display_name(a: dict) -> str:
+    """Status command me phone/account IDs nahi — readable naam, username fallback."""
+    full_name = " ".join(str(x).strip() for x in (a.get("first_name"), a.get("last_name")) if x)
+    for value in (a.get("name"), full_name, a.get("tg_username")):
+        text = str(value or "").strip().lstrip("@")
+        if not text:
+            continue
+        # Agar kisi purane record ka name field phone hi ho, usko bhi status me mat dikhayein.
+        text = re.sub(r"(?<!\w)\+?\d[\d\s().-]{7,}\d(?!\w)", "", text).strip(" -|")
+        if text and not re.fullmatch(r"[+()\d\s.-]+", text):
+            return text.replace("`", "ˋ")[:32]
+    return "Unnamed account"
+
+
 async def build_status() -> str:
     cfg = await db.system_config.find_one({"_id": "config"}) or {}
     br = float(cfg.get("breaker_until") or 0)
     today = await global_adds_today()
+    # Read only fields needed for the report; never include session strings or phone fields.
+    projection = {"account_id": 1, "name": 1, "first_name": 1, "last_name": 1, "tg_username": 1,
+                  "state": 1, "duplicate": 1, "duplicate_of": 1, "tier": 1, "locked_by": 1,
+                  "advocate": 1, "roles": 1, "dm_tier": 1, "dm_daily": 1, "dm_joined": 1,
+                  "strikes": 1, "limited_until": 1, "rest_until": 1, "flagged_recheck_at": 1,
+                  "probation_until": 1, "daily_adds": 1}
+    accounts = [a async for a in db.accounts_pool.find({}, projection).sort("account_id", 1)]
     counts = {}
-    async for a in db.accounts_pool.find({}, {"state": 1, "duplicate": 1}):
+    name_by_id = {}
+    for a in accounts:
         k = "dup" if a.get("duplicate") else a.get("state", "?")
         counts[k] = counts.get(k, 0) + 1
+        name_by_id[a.get("account_id")] = _status_display_name(a)
     pending = await db.scraped_queue.count_documents({"status": "pending"})
     lines = [f"📊 **Engine {VERSION}**",
              f"⏸ {'PAUSED' if await is_paused() else 'running'} | 🔌 breaker {ist(br) if br > now_ts() else 'off'} | 🕐 {'active hrs' if in_active_hours() else 'night'}",
@@ -2513,10 +2536,12 @@ async def build_status() -> str:
              " ".join(f"{STATE_ICON.get(k, '•')}{k}:{v}" for k, v in sorted(counts.items())),
              f"🌱 warm-up: {await db.accounts_pool.count_documents({'state': STATE_WARMING})} account(s)  (`warmup` for detail)",
              f"✉️ DM today: sent {await dm_sent_today()} · joined {await db.events.count_documents({'kind': 'dm_joined', 't': {'$gt': ist_day_start_ts()}})}  (`dm` for detail)", ""]
-    async for a in db.accounts_pool.find({}, {"session_string": 0}).sort("account_id", 1):
+    for a in accounts:
         st = a.get("state", "?")
+        label = _status_display_name(a)
         if a.get("duplicate"):
-            lines.append(f"👥 `{a['account_id']}` DUPLICATE of {a.get('duplicate_of')} — delete karo")
+            dup_name = name_by_id.get(a.get("duplicate_of"), "another account")
+            lines.append(f"👥 `{label}` DUPLICATE of `{dup_name}` — review karo")
             continue
         extra = ""
         if st == STATE_LIMITED:
@@ -2532,9 +2557,9 @@ async def build_status() -> str:
         adv = a.get("advocate") or {}
         advs = f" | 🧑‍⚖️{adv.get('attempts', 0)}" if adv.get("attempts") else ""
         if "dm" in (a.get("roles") or []):
-            lines.append(f"{STATE_ICON.get(st, '•')} `{a['account_id']}` {st}{extra} | ✉️ dmT{a.get('dm_tier', 1)} {a.get('dm_daily', 0)}/{dm_cap(a)} → joined {a.get('dm_joined', 0)} | strikes {a.get('strikes', 0)}{lock}")
+            lines.append(f"{STATE_ICON.get(st, '•')} `{label}` {st}{extra} | ✉️ dmT{a.get('dm_tier', 1)} {a.get('dm_daily', 0)}/{dm_cap(a)} → joined {a.get('dm_joined', 0)} | strikes {a.get('strikes', 0)}{lock}")
             continue
-        lines.append(f"{STATE_ICON.get(st, '•')} `{a['account_id']}` {st}{extra} | T{t} {a.get('daily_adds', 0)}/{Config.TIER_DAILY.get(t, 2)} | strikes {a.get('strikes', 0)}{advs}{lock}")
+        lines.append(f"{STATE_ICON.get(st, '•')} `{label}` {st}{extra} | T{t} {a.get('daily_adds', 0)}/{Config.TIER_DAILY.get(t, 2)} | strikes {a.get('strikes', 0)}{advs}{lock}")
     return "\n".join(lines)
 
 

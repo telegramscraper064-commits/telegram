@@ -8,6 +8,9 @@ Agri-exam students ko source channels se harvest karke target supergroup (`agriq
 
 ---
 
+## v5.14.3-status-names
+- Admin bot `status` output shows account names (username fallback) instead of phone/account IDs; phone fields are not selected for this report.
+
 ## v5.14.2-adminbot-fix — Telegram admin bot command fix
 - Admin bot accepts plain commands and Telegram slash forms (`/status`, `/status@krishnascrapper_bot`, `/help`, `/start`).
 - Fixed `block <uid>` / `unblock <uid>` parser; both previously never matched after tokenization.
