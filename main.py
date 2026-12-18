@@ -138,7 +138,7 @@ SECTIONS = {
         "source_stats": "general_source_stats",
         "blocked": "general_blocked_users",
         "daily_cap": 200,
-        "tier_daily": {"1": 3, "2": 4, "3": 8, "4": 10},
+        "tier_daily": {1: 3, 2: 4, 3: 8, 4: 10},
         "mix": (0, 0, 100),               # 100% inactive bucket (month/offline/empty/unknown)
         "active_quota": 0,                # unlimited active but mix weight 0
     },
@@ -439,7 +439,8 @@ class Database:
                 "section": "general", "target": SECTIONS["general"]["target"],
                 "source_channels": GENERAL_SOURCES, "is_paused": False,
                 "daily_cap": SECTIONS["general"]["daily_cap"],
-                "tier_daily": SECTIONS["general"]["tier_daily"],
+                # Mongo field names must be strings; runtime Config.TIER_DAILY keeps int tier keys.
+                "tier_daily": {str(k): int(v) for k, v in SECTIONS["general"]["tier_daily"].items()},
                 "active_mix": list(SECTIONS["general"]["mix"]),
                 "active_quota": SECTIONS["general"]["active_quota"],
                 "mix_preset_ver": "5.15-general", "pace": "safe",
