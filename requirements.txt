@@ -1,2 +1,16 @@
-python-telegram-bot>=21.0
-pymongo>=4.6
+# Web Framework
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30,<1.0
+
+# Database
+motor>=3.5,<4.0
+pymongo[srv]>=4.8,<5.0
+
+# Telegram
+telethon>=1.34,<2.0
+cryptg>=0.4,<1.0
+python-telegram-bot>=21.0,<22.0
+
+# Utilities
+pytz>=2024.1
+python-dotenv>=1.0,<2.0
