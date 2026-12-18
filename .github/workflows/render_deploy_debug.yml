@@ -1,0 +1,50 @@
+name: Render Deploy Debug (manual)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  debug:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Last deploy + logs (active service only)
+        env:
+          K1: ${{ secrets.RENDER_API_KEY_1 }}
+          S1: ${{ secrets.SERVICE_ID_1 }}
+          K2: ${{ secrets.RENDER_API_KEY_2 }}
+          S2: ${{ secrets.SERVICE_ID_2 }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error
+          def api(key, path):
+              req = urllib.request.Request("https://api.render.com/v1" + path,
+                    headers={"Authorization": f"Bearer {key}", "Accept": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      return r.status, json.loads(r.read() or b"null")
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode()[:500]
+          for key, sid in ((os.environ["K1"], os.environ["S1"]), (os.environ["K2"], os.environ["S2"])):
+              st, svc = api(key, f"/services/{sid}")
+              name = svc.get("name") if isinstance(svc, dict) else "?"
+              if isinstance(svc, dict) and svc.get("suspended") == "suspended":
+                  print(f"== {name}: suspended, skip ==")
+                  continue
+              st, deps = api(key, f"/services/{sid}/deploys?limit=3")
+              print(f"== {name}: deploys status {st} ==")
+              if not isinstance(deps, list) or not deps:
+                  print(json.dumps(deps)[:1000]); continue
+              for row in deps:
+                  d = row.get("deploy", {})
+                  print(json.dumps({"id": d.get("id"), "status": d.get("status"),
+                                    "commit": (d.get("commit") or {}).get("id", "")[:12],
+                                    "createdAt": d.get("createdAt"), "finishedAt": d.get("finishedAt")}))
+              did = deps[0].get("deploy", {}).get("id")
+              if did:
+                  for path in (f"/services/{sid}/deploys/{did}/logs", f"/services/{sid}/deploys/{did}"):
+                      st, body = api(key, path)
+                      text = body if isinstance(body, str) else json.dumps(body)
+                      print(f"-- {path} -> {st} --")
+                      print(text[-6000:])
+          PY
