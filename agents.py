@@ -30,9 +30,22 @@ import traceback
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-AGENTS_VERSION = "1.5.5"
+AGENTS_VERSION = "1.5.6-two-section"
 IST = timezone(timedelta(hours=5, minutes=30))
 NOW = time.time()
+
+# v5.15: same calendar-date lock as main.py. 18 Dec 2026 = agri, 19 Dec = general, alternate.
+SECTION_ANCHOR = datetime(2026, 12, 18).date()
+SECTIONS = {
+    "agri": {"label": "Agri", "target": "", "config_id": "config", "blacklist": "master_blacklist", "queue": "scraped_queue"},
+    "general": {"label": "General", "target": "@examupdatehubindia", "config_id": "general_config",
+                "blacklist": "general_blacklist", "queue": "general_scraped_queue"},
+}
+
+
+def current_add_section() -> str:
+    d = datetime.now(IST).date()
+    return "agri" if ((d - SECTION_ANCHOR).days % 2 == 0) else "general"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("agents")
@@ -56,6 +69,12 @@ def ist(ts) -> str:
         return datetime.fromtimestamp(float(ts), IST).strftime("%d %b %H:%M") if ts else "-"
     except Exception:
         return "-"
+
+
+def sec_col(db, kind: str, key=None):
+    """Collection for a section (default: aaj ka add-section)."""
+    key = key or current_add_section()
+    return db[SECTIONS[key][kind]]
 
 
 def http_json(url, method="GET", data=None, headers=None, timeout=40):
@@ -94,7 +113,8 @@ class Watcher:
         from telethon.sessions import StringSession
         from telethon.tl.functions.channels import GetAdminLogRequest
         from telethon.tl.types import ChannelAdminLogEventsFilter
-        group = os.environ.get("TARGET_GROUP", "agriquizworld")
+        key = current_add_section()
+        group = SECTIONS[key]["target"] or os.environ.get("TARGET_GROUP", "agriquizworld")
         day0 = datetime.now(IST).replace(hour=0, minute=0, second=0, microsecond=0)
         c = TelegramClient(StringSession(WATCHER_SESSION), API_ID, API_HASH, connection_retries=2, auto_reconnect=False,
                            device_model="Agents Supervisor", system_version="GitHub Actions", app_version=AGENTS_VERSION)
@@ -115,12 +135,12 @@ class Watcher:
                 max_id = r.events[-1].id
                 if r.events[-1].date.astimezone(IST) < day0:
                     break
-            dbu = {x["user_id"] for x in self.db.master_blacklist.find({"added_at": {"$gt": day0.timestamp()}}, {"user_id": 1})}
+            dbu = {x["user_id"] for x in sec_col(self.db, "blacklist", key).find({"added_at": {"$gt": day0.timestamp()}}, {"user_id": 1})}
             # admin log kabhi entries chhod deta hai (18 Sep: 8/41 asli adds log me nahi the) → DB-only ko membership se confirm karo
             from telethon.tl.functions.channels import GetParticipantRequest
             confirmed, not_in = 0, 0
             for uid in list(dbu - targets)[:40]:
-                q = self.db.scraped_queue.find_one({"user_id": uid}, {"username": 1, "access_hash": 1}) or {}
+                q = sec_col(self.db, "queue", key).find_one({"user_id": uid}, {"username": 1, "access_hash": 1}) or {}
                 try:
                     if q.get("username"):
                         ent_u = await c.get_entity(q["username"])
@@ -139,18 +159,37 @@ class Watcher:
 
     def run(self, b: Board):
         o = b.obs
+        key = current_add_section()
+        o["active_section"] = key
+        o["active_target"] = SECTIONS[key]["target"] or os.environ.get("TARGET_GROUP", "agriquizworld")
         hb = self.db.system_config.find_one({"_id": "heartbeat"}) or {}
-        cfg = self.db.system_config.find_one({"_id": "config"}) or {}
-        o["heartbeat"] = {k: hb.get(k) for k in ("injector_at", "harvester_at", "health_at", "version", "pace", "cap", "injector_inst")}
-        o["config"] = {"pace": cfg.get("pace", "safe"), "cap_override": cfg.get("cap_override"),
-                       "breaker_until": float(cfg.get("breaker_until") or 0), "paused": bool(cfg.get("paused")),
-                       "flood_events": [e for e in cfg.get("flood_events", []) if e.get("t", 0) > NOW - 6 * 3600]}
+        o["heartbeat"] = {k: hb.get(k) for k in ("injector_at", "harvester_at", "health_at", "version", "pace", "cap",
+                                                 "injector_inst", "section", "target")}
+        o["sections"] = {}
+        for k, s in SECTIONS.items():
+            cfg = self.db.system_config.find_one({"_id": s["config_id"]}) or {}
+            bl = sec_col(self.db, "blacklist", k)
+            q = sec_col(self.db, "queue", k)
+            o["sections"][k] = {
+                "label": s["label"], "target": s["target"] or os.environ.get("TARGET_GROUP", "agriquizworld"),
+                "pace": cfg.get("pace", "safe"), "cap_override": cfg.get("cap_override"),
+                "breaker_until": float(cfg.get("breaker_until") or 0), "paused": bool(cfg.get("is_paused")),
+                "flood_events": [e for e in cfg.get("flood_events", []) if e.get("t", 0) > NOW - 6 * 3600],
+                "adds_24h": bl.count_documents({"added_at": {"$gt": NOW - 86400}}),
+                "adds_total": bl.count_documents({}),
+                "adds_since_last_run": bl.count_documents({"added_at": {"$gt": NOW - 1800}}),
+                "pending": q.count_documents({"status": "pending"}),
+                "processing_stale": q.count_documents({"status": "processing", "processing_at": {"$lt": NOW - 3600}}),
+            }
+        cfg = self.db.system_config.find_one({"_id": SECTIONS[key]["config_id"]}) or {}
+        # backward-compatible top-level = aaj ke active section ke
+        o["config"] = o["sections"][key]
         o["accounts"] = list(self.db.accounts_pool.find({}, {"session_string": 0}))
-        o["adds_24h"] = self.db.master_blacklist.count_documents({"added_at": {"$gt": NOW - 86400}})
-        o["adds_total"] = self.db.master_blacklist.count_documents({})
-        o["adds_since_last_run"] = self.db.master_blacklist.count_documents({"added_at": {"$gt": NOW - 1800}})
-        o["pending"] = self.db.scraped_queue.count_documents({"status": "pending"})
-        o["processing_stale"] = self.db.scraped_queue.count_documents({"status": "processing", "processing_at": {"$lt": NOW - 3600}})
+        o["adds_24h"] = o["sections"][key]["adds_24h"]
+        o["adds_total"] = o["sections"][key]["adds_total"]
+        o["adds_since_last_run"] = o["sections"][key]["adds_since_last_run"]
+        o["pending"] = o["sections"][key]["pending"]
+        o["processing_stale"] = o["sections"][key]["processing_stale"]
         o["errors"] = list(self.db.errors.find({"t": {"$gt": NOW - 1800}}).sort("t", -1).limit(50))
         o["errors_24h"] = self.db.errors.count_documents({"t": {"$gt": NOW - 86400}})
         # 1.5.4: flood/block ki log-lines "errors" collection me bhi jaati hain (per flood 2 lines) — ye info hain, trouble nahi.
@@ -416,8 +455,12 @@ class Coder:
         return f"{aid} → {back}" if r.modified_count else None
 
     def fix_release_processing(self, p, b):
-        r = self.db.scraped_queue.update_many({"status": "processing", "processing_at": {"$lt": NOW - 3600}}, {"$set": {"status": "pending"}, "$unset": {"processing_at": "", "processing_by": ""}})
-        return f"released {r.modified_count} queue items"
+        total = 0
+        for k in SECTIONS:
+            r = sec_col(self.db, "queue", k).update_many({"status": "processing", "processing_at": {"$lt": NOW - 3600}},
+                                                         {"$set": {"status": "pending"}, "$unset": {"processing_at": "", "processing_by": ""}})
+            total += r.modified_count
+        return f"released {total} queue items (both sections)"
 
     def fix_pace_safe(self, p, b):
         cfg = self.db.system_config.find_one({"_id": "config"}) or {}
@@ -570,7 +613,11 @@ class Reporter:
         icon = {"CRIT": "🔴", "WARN": "🟡", "OK": "🟢"}[lvl]
         L = [f"{icon} AGENTS REPORT {o['ist_now']} IST — {lvl}",
              f"engine {o.get('live_version', '?')} | agents v{AGENTS_VERSION} | {'🕐 active hrs' if o['active_hours'] else '🌙 off hrs'}",
-             f"adds 24h {o['adds_24h']} (+{o['adds_since_last_run']} last 30m) | total {o['adds_total']} | pending {o['pending']}",
+             f"📆 add-day *{o.get('active_section', 'agri')}* → {o.get('active_target', '?')} (18 Dec 2026 anchor, alternate)",
+             f"adds 24h {o['adds_24h']} (+{o['adds_since_last_run']} last 30m) | total {o['adds_total']} | pending {o['pending']}"]
+        for k, s in o.get("sections", {}).items():
+            L.append(f"  • {s['label']}: {s['adds_24h']} adds/24h | pending {s['pending']} | breaker {'OPEN' if s['breaker_until'] > NOW else 'off'}")
+        L += [
              (lambda v: f"✔ verified today (Telegram log): {v['verified']}/{v['db']}" + (f" ⚠ {v['db_only']} unverified" if v['db_only'] else "") if v and 'error' not in v else "verify: n/a")(o.get("verify")),
              f"states: " + " ".join(f"{k}:{v}" for k, v in sorted(o.get("states", {}).items())),
              f"pace {o['config']['pace']} | breaker {'OPEN' if o['config']['breaker_until'] > NOW else 'off'} | errors 24h {o['errors_24h']}"]

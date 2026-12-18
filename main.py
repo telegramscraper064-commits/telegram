@@ -1,6 +1,9 @@
 """
-Telegram Automation Engine — v5.0 "Self-Regulating"
-====================================================
+Telegram Automation Engine — v5.15 "Two-Section"
+================================================
+v5.15: `agri` (existing, locked) + `general` (@examupdatehubindia, isolated collections).
+Add-day IST calendar date se lock: 18 Dec 2026 = agri, 19 Dec = general, phir alternate.
+
 Har account ek CHHOTA STATE MACHINE hai jo SpamBot se apna asli haal padhta hai
 aur us hisaab se khud ko dheema/tez/idle karta hai. Koi "dead" label nahi —
 sirf tab jab session sach me revoke ho.
@@ -84,7 +87,107 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.14.4-mix-50-25-25"
+VERSION = "5.15-two-section"
+
+
+# ==========================================================
+# TWO-SECTION SETUP (v5.15)
+#   agri       : @agriquizworld      -> existing collections/config, UNCHANGED behaviour/cap
+#   general    : @examupdatehubindia -> isolated general_* collections/config
+#   Add turns alternate by IST calendar date: 18 Dec 2026 = agri, 19 Dec = general, ...
+#   Both harvesters can keep queues warm; add/inject only runs for the active calendar day.
+# ==========================================================
+SECTION_ANCHOR = datetime(2026, 12, 18).date()   # agri day (locked by user)
+GENERAL_SOURCES = [
+    "UnderStandUPSC", "UnderStandUPSC2026", "upsc_prelims_mcq_pyq_quiz", "Test_Series_For_UPSC",
+    "upsc_IAS_PCS_MCQs", "Target_UPSC_PCS", "MemoUPSCDiscussion", "MemoUPSC", "upscsupersimplified",
+    "ojaankiasacademy", "iasdreams212", "mission_impossible_with_A_shukla", "akhil_buddhi",
+    "studyforcivilservices", "scsdailyquiz", "onlyuppsc", "uppcs1", "PCSSaarthi", "tcsjaiho",
+    "upsc_bpsc_mpsc_ncert_gk_gs_Quiz", "gkgsquiz4", "bihargk",
+    "upssscpetbystudyforcivilservices", "up_police_group", "upsi_constable_exam",
+    "sscquizparmar", "parmar_ssc", "SSC_CGL_CPO_CHSL_MTS_SI_JE", "ROKOStudyZoneSSC_Discussion",
+    "sscadda_official", "quizbymathsmania", "mathsmaniaSSC", "mathsbyabhinavrajput",
+    "RRB_Railway_NTPC_ALP_Science_Gk", "railway_rrb_rpf_alp_ntpc_group_d", "adda247railway",
+    "railway_kgs", "time4bank_exams", "pwbankingwallah", "gadiscussionchannel", "pib_bits",
+    "PIBBits_Discussion", "UPTETCTET_EXAM", "Defencewallahcds", "NationalDefenceInstitute",
+    "onlycurrentaffair", "samanyagyanedu", "indolgus", "adda247live", "RajaGuptaCurrentAffair",
+]
+
+SECTIONS = {
+    "agri": {
+        "label": "Agri",
+        "target": "",                     # abhi Config.TARGET_GROUP se aata hai (locked)
+        "config_id": "config",
+        "queue": "scraped_queue",
+        "blacklist": "master_blacklist",
+        "harvest_state": "harvest_state",
+        "source_stats": "source_stats",
+        "blocked": "blocked_users",
+        "daily_cap": None,                # None = current Config/cap_override logic (locked)
+        "tier_daily": None,               # None = current Config.PACE_PROFILES (locked)
+        "mix": None,                      # None = current Config.ACTIVE_MIX (locked)
+        "active_quota": None,
+    },
+    "general": {
+        "label": "General Exam",
+        "target": "@examupdatehubindia",
+        "config_id": "general_config",
+        "queue": "general_scraped_queue",
+        "blacklist": "general_blacklist",
+        "harvest_state": "general_harvest_state",
+        "source_stats": "general_source_stats",
+        "blocked": "general_blocked_users",
+        "daily_cap": 200,
+        "tier_daily": {1: 3, 2: 4, 3: 8, 4: 10},
+        "mix": (0, 0, 100),               # 100% inactive bucket (month/offline/empty/unknown)
+        "active_quota": 0,                # unlimited active but mix weight 0
+    },
+}
+
+# current execution context: harvester/injector/agent loops decide which section's collections db.* points to.
+# ContextVar = har ek async task ka apna section (DM/warmup agri me ho to injector general na badal de).
+import contextvars
+ACTIVE_SECTION_VAR = contextvars.ContextVar("active_section", default="agri")
+ACTIVE_SECTION = {"key": "agri"}   # backward-compatible mirror for quick reads
+
+
+def current_add_section(now: datetime | None = None) -> str:
+    """IST calendar-date lock: 18 Dec 2026 = agri, 19 Dec = general, alternate."""
+    d = (now or datetime.now(Config.IST)).date()
+    return "agri" if ((d - SECTION_ANCHOR).days % 2 == 0) else "general"
+
+
+def set_active_section(key: str):
+    key = key if key in SECTIONS else "agri"
+    ACTIVE_SECTION_VAR.set(key)
+    ACTIVE_SECTION["key"] = key
+
+
+def active_key() -> str:
+    k = ACTIVE_SECTION_VAR.get()
+    return k if k in SECTIONS else "agri"
+
+
+def active_section() -> dict:
+    return SECTIONS[active_key()]
+
+
+def sec_col(kind: str):
+    """Collection for the currently active section: sec_col("queue") -> sec_col('queue')."""
+    return db.col(kind)
+
+
+def apply_section_runtime(key: str):
+    """Set per-section runtime caps/mix/tiers. Agri passes None => code's existing locked behaviour."""
+    s = SECTIONS.get(key) or SECTIONS["agri"]
+    if s["daily_cap"] is not None:
+        Config.GLOBAL_MAX_ADDS_PER_DAY = int(s["daily_cap"])
+    if s["tier_daily"] is not None:
+        Config.TIER_DAILY = dict(s["tier_daily"])
+    if s["mix"] is not None:
+        Config.ACTIVE_MIX = tuple(s["mix"])
+    if s["active_quota"] is not None:
+        Config.ACTIVE_DAILY_QUOTA = int(s["active_quota"])
 
 
 class Config:
@@ -306,21 +409,43 @@ class Database:
         self.client = AsyncIOMotorClient(self.uri, serverSelectionTimeoutMS=8000)
         self.db = self.client[self.db_name]
         self.accounts_pool = self.db["accounts_pool"]
-        self.scraped_queue = self.db["scraped_queue"]
-        self.master_blacklist = self.db["master_blacklist"]
         self.system_config = self.db["system_config"]
-        self.harvest_state = self.db["harvest_state"]
         self.events = self.db["events"]              # audit log (adds, floods, state changes)
-        self.blocked_users = self.db["blocked_users"]  # DO-NOT-TOUCH list: jis target pe flood/spam aaya, koi account dobara touch nahi karega
         self.errors = self.db["errors"]
         self.agent_state = self.db["agent_state"]
-        self.source_stats = self.db["source_stats"]    # v5.9: per-source success/limits
+        for k, s in SECTIONS.items():
+            if k == "agri":
+                self.scraped_queue = self.db[s["queue"]]
+                self.master_blacklist = self.db[s["blacklist"]]
+                self.harvest_state = self.db[s["harvest_state"]]
+                self.source_stats = self.db[s["source_stats"]]
+                self.blocked_users = self.db[s["blocked"]]
+            else:
+                self.general_scraped_queue = self.db[s["queue"]]
+                self.general_blacklist = self.db[s["blacklist"]]
+                self.general_harvest_state = self.db[s["harvest_state"]]
+                self.general_source_stats = self.db[s["source_stats"]]
+                self.general_blocked_users = self.db[s["blocked"]]
+        set_active_section("agri")
         await self.client.admin.command("ping")
         logger.info("✅ Connected to MongoDB")
         _h = MongoErrorHandler(); _h.setLevel(logging.WARNING); _h.setFormatter(logging.Formatter("%(message)s")); logging.getLogger().addHandler(_h)
         await self._ensure_indexes()
         await self.system_config.update_one({"_id": "config"},
                                             {"$setOnInsert": {"source_channels": [], "is_paused": False}}, upsert=True)
+        await self.system_config.update_one(
+            {"_id": "general_config"},
+            {"$setOnInsert": {
+                "section": "general", "target": SECTIONS["general"]["target"],
+                "source_channels": GENERAL_SOURCES, "is_paused": False,
+                "daily_cap": SECTIONS["general"]["daily_cap"],
+                "tier_daily": SECTIONS["general"]["tier_daily"],
+                "active_mix": list(SECTIONS["general"]["mix"]),
+                "active_quota": SECTIONS["general"]["active_quota"],
+                "mix_preset_ver": "5.15-general", "pace": "safe",
+            }},
+            upsert=True,
+        )
 
     async def _ensure_indexes(self):
         async def idx(col, keys, **kw):
@@ -346,8 +471,17 @@ class Database:
         await idx(self.source_stats, [("channel", ASCENDING)], unique=True)
         await idx(self.scraped_queue, [("status", ASCENDING), ("score", DESCENDING), ("_id", ASCENDING)], name="quality_pick")   # v5.9
         await idx(self.harvest_state, [("channel", ASCENDING)], unique=True)
+        await idx(self.general_scraped_queue, [("user_id", ASCENDING)], unique=True)
+        await idx(self.general_scraped_queue, [("status", ASCENDING), ("_id", ASCENDING)])
+        await idx(self.general_blacklist, [("user_id", ASCENDING)], unique=True)
+        await idx(self.general_blocked_users, [("user_id", ASCENDING)], unique=True)
+        await idx(self.general_source_stats, [("channel", ASCENDING)], unique=True)
+        await idx(self.general_harvest_state, [("channel", ASCENDING)], unique=True)
         await idx(self.events, [("t", ASCENDING)], expireAfterSeconds=30 * 86400)
         await idx(self.errors, [("t", ASCENDING)], expireAfterSeconds=7 * 86400)
+
+    def col(self, kind: str):
+        return getattr(self, active_section()[kind])
 
     async def disconnect(self):
         if self.client:
@@ -359,7 +493,7 @@ db = Database(Config.MONGO_URI)
 
 async def log_event(kind: str, account_id: str = "", **data):
     try:
-        await db.events.insert_one({"t": now_ts(), "kind": kind, "acc": account_id, "inst": Config.INSTANCE_ID, **data})
+        await db.events.insert_one({"t": now_ts(), "kind": kind, "acc": account_id, "inst": Config.INSTANCE_ID, "section": active_key(), **data})
     except Exception:
         pass
 
@@ -811,14 +945,14 @@ async def apply_verdict(account_id: str, info: dict, context: str) -> str:
 async def block_user(uid: int, doc: dict, account_id: str, code: str):
     """Target ko permanent DO-NOT-TOUCH list me daalo (blocked_users) + queue se hatao. Koi bhi account isse dobara touch nahi karega."""
     try:
-        await db.blocked_users.update_one(
+        await sec_col("blocked").update_one(
             {"user_id": uid},
             {"$setOnInsert": {"user_id": uid, "username": doc.get("username"), "name": doc.get("name"),
                               "source_channel": doc.get("source_channel"), "blocked_at": now_ts(), "blocked_by": account_id, "reason": code[:80]},
              "$inc": {"hits": 1}}, upsert=True)
     except Exception:
         pass
-    await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {"status": "blocked", "reason": code[:80], "blocked_at": now_ts()},
+    await sec_col("queue").update_one({"_id": doc["_id"]}, {"$set": {"status": "blocked", "reason": code[:80], "blocked_at": now_ts()},
                                                             "$unset": {"processing_at": "", "processing_by": ""}})
     await log_event("block_user", account_id, user_id=uid, code=code)
     logger.warning(f"🚫 {uid} (@{doc.get('username')}) BLOCKED — {code} on {account_id}; no account will touch it again")
@@ -839,10 +973,11 @@ async def handle_flood(client: TelegramClient, account_id: str, code: str, repea
 
 
 async def record_flood_for_breaker(account_id: str, verdict: str):
-    await db.system_config.update_one({"_id": "config"}, {"$push": {"flood_events": {"t": now_ts(), "acc": account_id, "v": verdict}}})
-    cfg = await db.system_config.find_one({"_id": "config"}) or {}
+    cid = active_section()["config_id"]
+    await db.system_config.update_one({"_id": cid}, {"$push": {"flood_events": {"t": now_ts(), "acc": account_id, "v": verdict}}})
+    cfg = await db.system_config.find_one({"_id": cid}) or {}
     recent = [e for e in cfg.get("flood_events", []) if e["t"] > now_ts() - Config.BREAKER_WINDOW_SECONDS]
-    await db.system_config.update_one({"_id": "config"}, {"$set": {"flood_events": recent[-50:]}})
+    await db.system_config.update_one({"_id": cid}, {"$set": {"flood_events": recent[-50:]}})
     # breaker sirf REAL account trouble pe (SpamBot != ok). Clean-verdict flood = group throttle → account 6h rest, baaki chalte rahen.
     real = [e for e in recent if e.get("v") != "ok"]
     # v5.9.3: clean (SpamBot ok) floods = group throttle ya kharab target — account ko koi khatra nahi, isliye breaker
@@ -853,13 +988,13 @@ async def record_flood_for_breaker(account_id: str, verdict: str):
         all_clean = all(e.get("v") == "ok" for e in real)
         hours = 1 if all_clean else Config.BREAKER_PAUSE_HOURS   # group throttle → 1h (v5.9.3); account trouble → 12h
         until = now_ts() + hours * 3600
-        await db.system_config.update_one({"_id": "config"}, {"$set": {"breaker_until": until}})
+        await db.system_config.update_one({"_id": cid}, {"$set": {"breaker_until": until}})
         logger.error(f"🔌 BREAKER: {len(real)} floods/{Config.BREAKER_WINDOW_SECONDS // 60}min ({'group throttle' if all_clean else 'account trouble'}) → injector paused till {ist(until)}")
         await notify_admin(f"🔌 *CIRCUIT BREAKER* — {len(real)} accounts pe flood 1h me. Injector *{ist(until)} IST* tak paused.\n`breaker reset` se force-on.")
 
 
 async def breaker_active() -> bool:
-    cfg = await db.system_config.find_one({"_id": "config"}, {"breaker_until": 1}) or {}
+    cfg = await db.system_config.find_one({"_id": active_section()["config_id"]}, {"breaker_until": 1}) or {}
     return float(cfg.get("breaker_until") or 0) > now_ts()
 
 
@@ -889,10 +1024,11 @@ async def lifecycle_tick():
                                           "dm_clean_since": {"$gt": 0, "$lte": now - Config.DM_TIER_UP_DAYS * 86400}}):
         await db.accounts_pool.update_many({"account_id": a["account_id"]}, {"$set": {"dm_tier": a.get("dm_tier", 1) + 1, "dm_clean_since": now}})
         logger.info(f"⬆️ [dm] {a['account_id']} dm_tier {a.get('dm_tier', 1)} → {a.get('dm_tier', 1) + 1}")
-    # stale processing
-    await db.scraped_queue.update_many(
-        {"status": "processing", "processing_at": {"$lt": now - Config.PROCESSING_STALE_SECONDS}},
-        {"$set": {"status": "pending"}, "$unset": {"processing_at": "", "processing_by": ""}})
+    # stale processing (both section queues)
+    for k in SECTIONS:
+        await getattr(db, SECTIONS[k]["queue"]).update_many(
+            {"status": "processing", "processing_at": {"$lt": now - Config.PROCESSING_STALE_SECONDS}},
+            {"$set": {"status": "pending"}, "$unset": {"processing_at": "", "processing_by": ""}})
 
 
 async def health_sweep():
@@ -956,6 +1092,7 @@ async def health_loop():
     await asyncio.sleep(60)
     while is_engine_running:
         try:
+            set_active_section("agri")   # health/advocate account-level process; agri config pace lock rahe
             await heartbeat("health")
             await lifecycle_tick()   # state flips (resting→active etc.) injector ke cap-sleep pe depend na karein
             await health_sweep()
@@ -1004,7 +1141,7 @@ def next_window_start_ts(jitter_max: int = 3600) -> float:
 
 
 async def is_paused() -> bool:
-    cfg = await db.system_config.find_one({"_id": "config"}, {"is_paused": 1})
+    cfg = await db.system_config.find_one({"_id": active_section()["config_id"]}, {"is_paused": 1})
     return bool(cfg and cfg.get("is_paused"))
 
 
@@ -1015,11 +1152,11 @@ def ist_day_start_ts() -> float:
 
 async def global_adds_today() -> int:
     """Adds since IST midnight (calendar day), NOT rolling 24h — rolling window blocked every morning."""
-    return await db.master_blacklist.count_documents({"added_at": {"$gt": ist_day_start_ts()}})
+    return await sec_col("blacklist").count_documents({"added_at": {"$gt": ist_day_start_ts()}})
 
 
 async def join_target(client: TelegramClient):
-    target = Config.TARGET_GROUP.strip()
+    target = (active_section().get("target") or Config.TARGET_GROUP).strip()
     inv = None
     if "joinchat/" in target:
         inv = target.split("joinchat/")[-1].strip("/")
@@ -1062,7 +1199,7 @@ _AGRI_RE = re.compile(r"(agri|agro|afo|bsc|b\.sc|msc|kisan|krishi|farm|ibps|naba
                       r"gupta|mishra|pandey|tiwari|chaudhary|jat\b|maurya|nishad|dubey)", re.I)
 _EMOJI_RE = re.compile("[\U0001F300-\U0001FAFF\u2600-\u27BF\U0001F900-\U0001F9FF]")
 _FOREIGN_RE = re.compile("[\u0400-\u04FF\u0600-\u06FF\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF\u0E00-\u0E7F]")
-_SOURCE_STATS: dict = {"at": 0.0, "data": {}}
+_SOURCE_STATS: dict = {"at": 0.0, "data": {}, "sections": {"agri": {"at": 0.0, "data": {}}, "general": {"at": 0.0, "data": {}}}}
 
 
 def status_label(u) -> tuple[str, float | None]:
@@ -1156,24 +1293,25 @@ def score_doc_fields(u: User | None, uid: int, username, name, source, last_msg_
 
 
 async def refresh_source_stats(force: bool = False):
-    """Per source: tried/added/rate (+ limits attributed). 30 min cache in-process, DB me `source_stats` collection."""
-    if not force and now_ts() - _SOURCE_STATS["at"] < 1800:
-        return _SOURCE_STATS["data"]
+    """Per source: tried/added/rate (+ limits attributed). 30 min cache PER SECTION (agri/general alag)."""
+    cache = _SOURCE_STATS["sections"][active_key()]
+    if not force and now_ts() - cache["at"] < 1800:
+        return cache["data"]
     data: dict = {}
     try:
         pipe = [{"$match": {"status": {"$in": ["added", "invalid", "blocked"]}}},
                 {"$group": {"_id": {"s": "$source_channel", "st": "$status"}, "n": {"$sum": 1}}}]
-        async for r in db.scraped_queue.aggregate(pipe):
+        async for r in sec_col("queue").aggregate(pipe):
             k = _channel_key(r["_id"]["s"] or "?")
             d = data.setdefault(k, {"tried": 0, "added": 0, "limits": 0})
             d["tried"] += r["n"]
             if r["_id"]["st"] == "added":
                 d["added"] += r["n"]
         # v5.9.3: floods per source (requeued ya blocked targets jin pe flood aaya) — PeerFlood-magnet sources pakadne ke liye
-        async for r in db.scraped_queue.aggregate([{"$match": {"last_flood_at": {"$exists": True}}},
+        async for r in sec_col("queue").aggregate([{"$match": {"last_flood_at": {"$exists": True}}},
                                                    {"$group": {"_id": "$source_channel", "n": {"$sum": 1}}}]):
             data.setdefault(_channel_key(r["_id"] or "?"), {"tried": 0, "added": 0, "limits": 0})["floods"] = r["n"]
-        async for r in db.source_stats.find({}):
+        async for r in sec_col("source_stats").find({}):
             d = data.setdefault(r["channel"], {"tried": 0, "added": 0, "limits": 0})
             d["limits"] = int(r.get("limits") or 0)
             d["manual_ok"] = bool(r.get("manual_ok"))
@@ -1185,7 +1323,7 @@ async def refresh_source_stats(force: bool = False):
             d["flood_rate"] = fl / (d["tried"] + fl) if (d["tried"] + fl) else 0.0
             d["bad"] = (not d.get("manual_ok")) and ((d["tried"] >= 20 and d["rate"] < Config.SOURCE_MIN_RATE) or
                                                      (fl >= Config.SOURCE_FLOOD_MIN and d["flood_rate"] >= Config.SOURCE_MAX_FLOOD_RATE))
-            await db.source_stats.update_one({"channel": k}, {"$set": {"tried": d["tried"], "added": d["added"], "rate": round(d["rate"], 3),
+            await sec_col("source_stats").update_one({"channel": k}, {"$set": {"tried": d["tried"], "added": d["added"], "rate": round(d["rate"], 3),
                                                                       "floods": fl, "flood_rate": round(d["flood_rate"], 3), "bad": d["bad"], "updated": now_ts()}}, upsert=True)
             if d["bad"] and not d.get("quarantined_at"):
                 newly_bad.append(k)
@@ -1193,22 +1331,22 @@ async def refresh_source_stats(force: bool = False):
             await quarantine_sources(newly_bad, data)
     except Exception as e:
         logger.warning(f"source_stats: {type(e).__name__}: {e}")
-    _SOURCE_STATS.update({"at": now_ts(), "data": data})
+    cache.update({"at": now_ts(), "data": data})
     return data
 
 
 async def quarantine_sources(keys: list[str], data: dict):
     """v5.9.3: kharab source → uske pending targets 'unusable' (reason bad_source_auto), harvest disabled, admin ko ek baar message.
     Idempotent + multi-instance safe (quarantined_at guard; update_many). Wapas lane ke liye: `channel ok <name>`."""
-    raw = [s for s in await db.scraped_queue.distinct("source_channel", {"status": "pending"}) if s and _channel_key(s) in keys]
+    raw = [s for s in await sec_col("queue").distinct("source_channel", {"status": "pending"}) if s and _channel_key(s) in keys]
     n = 0
     if raw:
-        r = await db.scraped_queue.update_many({"status": "pending", "source_channel": {"$in": raw}},
+        r = await sec_col("queue").update_many({"status": "pending", "source_channel": {"$in": raw}},
                                                {"$set": {"status": "unusable", "reason": "bad_source_auto", "quarantined_at": now_ts()}})
         n = r.modified_count
     for k in keys:
-        await db.source_stats.update_one({"channel": k}, {"$set": {"quarantined_at": now_ts()}}, upsert=True)
-        await db.harvest_state.update_one({"channel": k}, {"$set": {"disabled": True, "last_error": "auto: bad source (rate/flood)"}})
+        await sec_col("source_stats").update_one({"channel": k}, {"$set": {"quarantined_at": now_ts()}}, upsert=True)
+        await sec_col("harvest_state").update_one({"channel": k}, {"$set": {"disabled": True, "last_error": "auto: bad source (rate/flood)"}})
     lines = [f"• `{k}` success {int(data[k]['rate'] * 100)}% ({data[k]['added']}/{data[k]['tried']}), floods {data[k].get('floods', 0)} ({int(data[k]['flood_rate'] * 100)}%)" for k in keys]
     logger.warning(f"🧪 source quarantine: {keys} → {n} targets unusable")
     await log_event("source_quarantine", "system", note=f"{keys} → {n} unusable")
@@ -1219,16 +1357,16 @@ async def attribute_limit_to_sources(account_id: str):
     """Account limited hua → uske pichhle 48h ke adds ke sources ko 'limits' penalty (report wahin se aayi hogi)."""
     try:
         since = now_ts() - 48 * 3600
-        ids = [d["user_id"] async for d in db.master_blacklist.find({"added_by": account_id, "added_at": {"$gt": since}}, {"user_id": 1})]
+        ids = [d["user_id"] async for d in sec_col("blacklist").find({"added_by": account_id, "added_at": {"$gt": since}}, {"user_id": 1})]
         if not ids:
             return
         srcs: dict[str, int] = {}
-        async for d in db.scraped_queue.find({"user_id": {"$in": ids}}, {"source_channel": 1}):
+        async for d in sec_col("queue").find({"user_id": {"$in": ids}}, {"source_channel": 1}):
             k = _channel_key(d.get("source_channel") or "?")
             srcs[k] = srcs.get(k, 0) + 1
         for k in srcs:
-            await db.source_stats.update_one({"channel": k}, {"$inc": {"limits": 1}, "$push": {"limit_log": {"t": now_ts(), "acc": account_id, "n": srcs[k]}}}, upsert=True)
-        _SOURCE_STATS["at"] = 0
+            await sec_col("source_stats").update_one({"channel": k}, {"$inc": {"limits": 1}, "$push": {"limit_log": {"t": now_ts(), "acc": account_id, "n": srcs[k]}}}, upsert=True)
+        _SOURCE_STATS["sections"][active_key()]["at"] = 0
         logger.info(f"📉 limit on {account_id} attributed to sources {srcs}")
     except Exception as e:
         logger.warning(f"attribute_limit: {type(e).__name__}: {e}")
@@ -1256,7 +1394,7 @@ ALLOWED_ADD_STATUSES = ("online", "recently", "week", "month", "offline")
 
 async def active_quota_used() -> int:
     """Aaj (IST) kitne active (online/recently) adds hue."""
-    cfg = await db.system_config.find_one({"_id": "config"}, {"active_day": 1, "active_used": 1}) or {}
+    cfg = await db.system_config.find_one({"_id": active_section()["config_id"]}, {"active_day": 1, "active_used": 1}) or {}
     day = ist_day_start_ts()
     return int(cfg.get("active_used") or 0) if float(cfg.get("active_day") or 0) == day else 0
 
@@ -1275,9 +1413,10 @@ async def active_quota_exceeded() -> bool:
 
 async def active_quota_use():
     day = ist_day_start_ts()
-    r = await db.system_config.update_one({"_id": "config", "active_day": day}, {"$inc": {"active_used": 1}})
+    cid = active_section()["config_id"]
+    r = await db.system_config.update_one({"_id": cid, "active_day": day}, {"$inc": {"active_used": 1}})
     if not r.matched_count:
-        await db.system_config.update_one({"_id": "config"}, {"$set": {"active_day": day, "active_used": 1}}, upsert=True)
+        await db.system_config.update_one({"_id": cid}, {"$set": {"active_day": day, "active_used": 1}}, upsert=True)
 
 
 async def pick_target(acc: str):
@@ -1290,18 +1429,18 @@ async def pick_target(acc: str):
     bucket, statuses = pick_mix_bucket()
     if no_active and bucket == "active":
         bucket, statuses = _MIX_BUCKETS[1]
-    doc = await db.scraped_queue.find_one_and_update({**base, "score": {"$gte": Config.QUALITY_MIN}, "tg_status": {"$in": list(statuses)}}, upd,
+    doc = await sec_col("queue").find_one_and_update({**base, "score": {"$gte": Config.QUALITY_MIN}, "tg_status": {"$in": list(statuses)}}, upd,
                                                      sort=[("score", DESCENDING), ("_id", ASCENDING)])
     if doc:
         return doc, f"mix:{bucket}"
-    doc = await db.scraped_queue.find_one_and_update({**base, "score": {"$gte": Config.QUALITY_MIN}, "tg_status": {"$in": allowed}}, upd,
+    doc = await sec_col("queue").find_one_and_update({**base, "score": {"$gte": Config.QUALITY_MIN}, "tg_status": {"$in": allowed}}, upd,
                                                      sort=[("score", DESCENDING), ("_id", ASCENDING)])
     if doc:
         return doc, "scored"
-    doc = await db.scraped_queue.find_one_and_update({**base, "score": {"$exists": False}}, upd, sort=[("_id", ASCENDING)])
+    doc = await sec_col("queue").find_one_and_update({**base, "score": {"$exists": False}}, upd, sort=[("_id", ASCENDING)])
     if doc:
         return doc, "unscored"
-    doc = await db.scraped_queue.find_one_and_update({**base, "score": {"$lt": Config.QUALITY_MIN}, "tg_status": {"$in": allowed}}, upd,
+    doc = await sec_col("queue").find_one_and_update({**base, "score": {"$lt": Config.QUALITY_MIN}, "tg_status": {"$in": allowed}}, upd,
                                                      sort=[("score", DESCENDING), ("_id", ASCENDING)])
     return doc, "low"
 
@@ -1312,7 +1451,7 @@ async def scorer_pass(client: TelegramClient, account_id: str, budget: int) -> i
     await refresh_source_stats()
     scored = 0
     # (a) own-scraped docs: access_hash isi session ka hai → bulk
-    own = [d async for d in db.scraped_queue.find({"status": "pending", "username": {"$nin": [None, ""]}, "score": {"$exists": False},
+    own = [d async for d in sec_col("queue").find({"status": "pending", "username": {"$nin": [None, ""]}, "score": {"$exists": False},
                                                      "scraped_by": account_id, "access_hash": {"$ne": None}}).sort("_id", ASCENDING).limit(budget)]
     for i in range(0, len(own), 100):
         chunk = own[i:i + 100]
@@ -1328,13 +1467,13 @@ async def scorer_pass(client: TelegramClient, account_id: str, budget: int) -> i
             fields = score_doc_fields(u, d["user_id"], d.get("username"), d.get("name"), d.get("source_channel"),
                                       d.get("last_msg_at"), d.get("msg_count") or 0)
             fields["score_src"] = "bulk" if u else "bulk_miss"
-            await db.scraped_queue.update_one({"_id": d["_id"]}, {"$set": fields})
+            await sec_col("queue").update_one({"_id": d["_id"]}, {"$set": fields})
             scored += 1
         await asyncio.sleep(random.uniform(2, 4))
     # (b) others: resolve by username (queue head first), small budget
     rest_budget = max(0, min(150, budget - scored))
     if rest_budget:
-        others = [d async for d in db.scraped_queue.find({"status": "pending", "username": {"$nin": [None, ""]}, "score": {"$exists": False}})
+        others = [d async for d in sec_col("queue").find({"status": "pending", "username": {"$nin": [None, ""]}, "score": {"$exists": False}})
                   .sort("_id", ASCENDING).limit(rest_budget)]
         for d in others:
             try:
@@ -1349,7 +1488,7 @@ async def scorer_pass(client: TelegramClient, account_id: str, budget: int) -> i
             fields["score_src"] = "resolve" if u else "resolve_miss"
             if u is None:
                 fields["status"] = "invalid"; fields["reason"] = "unresolvable@score"
-            await db.scraped_queue.update_one({"_id": d["_id"]}, {"$set": fields})
+            await sec_col("queue").update_one({"_id": d["_id"]}, {"$set": fields})
             scored += 1
             await asyncio.sleep(random.uniform(2, 4))
     if scored:
@@ -1360,11 +1499,11 @@ async def scorer_pass(client: TelegramClient, account_id: str, budget: int) -> i
 async def bulk_scorer_tick():
     """v5.9.1 backfill accelerator: jis account ne sabse zyada unscored docs scrape kiye (Niki: 17.5k), use idle hote hi
     (daily cap full / gap me / resting / raat) claim karke 100-per-call bulk scoring. Har 20 min max ek pass. Read-only."""
-    cfg = await db.system_config.find_one({"_id": "config"}, {"scorer_last": 1}) or {}
+    cfg = await db.system_config.find_one({"_id": active_section()["config_id"]}, {"scorer_last": 1}) or {}
     if now_ts() - float(cfg.get("scorer_last") or 0) < 1200:
         return
     top = None
-    async for r in db.scraped_queue.aggregate([{"$match": {"status": "pending", "username": {"$nin": [None, ""]}, "score": {"$exists": False}, "access_hash": {"$ne": None}}},
+    async for r in sec_col("queue").aggregate([{"$match": {"status": "pending", "username": {"$nin": [None, ""]}, "score": {"$exists": False}, "access_hash": {"$ne": None}}},
                                                {"$group": {"_id": "$scraped_by", "n": {"$sum": 1}}}, {"$sort": {"n": -1}}, {"$limit": 1}]):
         top = r
     if not top or top["n"] < 50:
@@ -1380,7 +1519,7 @@ async def bulk_scorer_tick():
         account = await claim_account({"account_id": owner, "state": {"$ne": STATE_DEAD}}, "last_harvest_time")
     if not account:
         return
-    await db.system_config.update_one({"_id": "config"}, {"$set": {"scorer_last": now_ts()}})
+    await db.system_config.update_one({"_id": active_section()["config_id"]}, {"$set": {"scorer_last": now_ts()}})
     client = make_client(account["session_string"], owner)
     hb = asyncio.create_task(lock_heartbeat(owner))
     try:
@@ -1487,11 +1626,11 @@ def _channel_key(ch: str) -> str:
 
 async def get_channel_state(channel: str) -> dict:
     key = _channel_key(channel)
-    st = await db.harvest_state.find_one({"channel": key})
+    st = await sec_col("harvest_state").find_one({"channel": key})
     if not st:
         st = {"channel": key, "last_msg_id": 0, "last_msg_date": None, "last_run": 0, "runs": 0,
               "total_users": 0, "fail_count": 0, "disabled": False, "last_error": ""}
-        await db.harvest_state.update_one({"channel": key}, {"$setOnInsert": st}, upsert=True)
+        await sec_col("harvest_state").update_one({"channel": key}, {"$setOnInsert": st}, upsert=True)
     return st
 
 
@@ -1540,16 +1679,16 @@ async def harvest_channel(client: TelegramClient, account_id: str, channel: str)
             if n % 200 == 0:
                 await asyncio.sleep(1)
         if oldest_seen:
-            await db.harvest_state.update_one({"channel": key}, {"$set": {"deep_offset_id": oldest_seen}}, upsert=True)
+            await sec_col("harvest_state").update_one({"channel": key}, {"$set": {"deep_offset_id": oldest_seen}}, upsert=True)
     inserted = 0
     if senders:
         ids = list(senders)
         known = set()
-        async for d in db.master_blacklist.find({"user_id": {"$in": ids}}, {"user_id": 1}):
+        async for d in sec_col("blacklist").find({"user_id": {"$in": ids}}, {"user_id": 1}):
             known.add(d["user_id"])
-        async for d in db.scraped_queue.find({"user_id": {"$in": ids}}, {"user_id": 1}):
+        async for d in sec_col("queue").find({"user_id": {"$in": ids}}, {"user_id": 1}):
             known.add(d["user_id"])
-        async for d in db.blocked_users.find({"user_id": {"$in": ids}}, {"user_id": 1}):
+        async for d in sec_col("blocked").find({"user_id": {"$in": ids}}, {"user_id": 1}):
             known.add(d["user_id"])   # DO-NOT-TOUCH list
         await refresh_source_stats()
         docs = []
@@ -1566,10 +1705,10 @@ async def harvest_channel(client: TelegramClient, account_id: str, channel: str)
             docs.append(d)
         if docs:
             try:
-                inserted = len((await db.scraped_queue.insert_many(docs, ordered=False)).inserted_ids)
+                inserted = len((await sec_col("queue").insert_many(docs, ordered=False)).inserted_ids)
             except BulkWriteError as e:
                 inserted = int(e.details.get("nInserted", 0)) if getattr(e, "details", None) else 0
-    await db.harvest_state.update_one({"channel": key}, {"$set": {
+    await sec_col("harvest_state").update_one({"channel": key}, {"$set": {
         "last_msg_id": newest_id, "last_msg_date": newest_date, "last_run": now_ts(), "fail_count": 0, "last_error": ""},
         "$inc": {"runs": 1, "total_users": inserted}})
     logger.info(f"🕷️ {key}: {n} new msgs, +{inserted} users (ckpt {last_id}→{newest_id})")
@@ -1601,7 +1740,7 @@ async def harvest_members(client: TelegramClient, account_id: str, channel: str,
         return 0
     ids = list(seen)
     known = set()
-    for col in (db.master_blacklist, db.scraped_queue, db.blocked_users):
+    for col in (sec_col("blacklist"), sec_col("queue"), sec_col("blocked")):
         async for d in col.find({"user_id": {"$in": ids}}, {"user_id": 1}):
             known.add(d["user_id"])
     await refresh_source_stats()
@@ -1620,21 +1759,21 @@ async def harvest_members(client: TelegramClient, account_id: str, channel: str,
     inserted = 0
     if docs:
         try:
-            inserted = len((await db.scraped_queue.insert_many(docs, ordered=False)).inserted_ids)
+            inserted = len((await sec_col("queue").insert_many(docs, ordered=False)).inserted_ids)
         except BulkWriteError as e:
             inserted = int(e.details.get("nInserted", 0)) if getattr(e, "details", None) else 0
-    await db.harvest_state.update_one({"channel": key}, {"$set": {"last_members_run": now_ts()}, "$inc": {"total_users": inserted}}, upsert=True)
+    await sec_col("harvest_state").update_one({"channel": key}, {"$set": {"last_members_run": now_ts()}, "$inc": {"total_users": inserted}}, upsert=True)
     logger.info(f"🕷️ members {key}: +{inserted} username users")
     return inserted
 
 
 async def mark_channel_failed(channel: str, err: str):
     key = _channel_key(channel)
-    st = await db.harvest_state.find_one_and_update({"channel": key},
+    st = await sec_col("harvest_state").find_one_and_update({"channel": key},
         {"$inc": {"fail_count": 1}, "$set": {"last_error": err[:200], "last_run": now_ts()}},
         upsert=True, return_document=ReturnDocument.AFTER)
     if st and st.get("fail_count", 0) >= Config.CHANNEL_FAIL_LIMIT and not st.get("disabled"):
-        await db.harvest_state.update_one({"channel": key}, {"$set": {"disabled": True}})
+        await sec_col("harvest_state").update_one({"channel": key}, {"$set": {"disabled": True}})
         await notify_admin(f"🚫 Channel `{key}` disabled ({Config.CHANNEL_FAIL_LIMIT}x fail): {err[:120]}\n`channel enable {key}`")
 
 
@@ -1643,16 +1782,21 @@ async def harvester_engine():
     while is_engine_running:
         try:
             await heartbeat("harvester")
+            # v5.15: harvester bhi usi section ke liye chalao jo aaj ka add-day hai (agri/general alternate)
+            hkey = current_add_section()
+            set_active_section(hkey)
+            apply_section_runtime(hkey)
             if await is_paused():
                 await asyncio.sleep(60)
                 continue
-            cfg = await db.system_config.find_one({"_id": "config"}) or {}
+            hsec = active_section()
+            cfg = await db.system_config.find_one({"_id": hsec["config_id"]}) or {}
             channels = cfg.get("source_channels", [])
             if not channels:
                 await asyncio.sleep(300)
                 continue
             # v5.8: HARVESTER ALWAYS-ON. usable (username-wale pending) < target → har 1h round; warna normal interval.
-            pending = await db.scraped_queue.count_documents({"status": "pending", "username": {"$nin": [None, ""]}})
+            pending = await sec_col("queue").count_documents({"status": "pending", "username": {"$nin": [None, ""]}})
             interval = 3600 if pending < Config.QUEUE_TARGET_PENDING else Config.HARVEST_INTERVAL_SECONDS
             wait = interval - (now_ts() - float(cfg.get("harvest_last_round") or 0))
             if wait > 0:
@@ -1689,8 +1833,8 @@ async def harvester_engine():
                     try:
                         total += await harvest_channel(client, acc, ch)
                         await asyncio.sleep(random.randint(3, 8))
-                        usable = await db.scraped_queue.count_documents({"status": "pending", "username": {"$nin": [None, ""]}})
-                        if usable < Config.QUEUE_TARGET_PENDING // 2 and not (await db.harvest_state.find_one({"channel": _channel_key(ch)}) or {}).get("last_members_run"):
+                        usable = await sec_col("queue").count_documents({"status": "pending", "username": {"$nin": [None, ""]}})
+                        if usable < Config.QUEUE_TARGET_PENDING // 2 and not (await sec_col("harvest_state").find_one({"channel": _channel_key(ch)}) or {}).get("last_members_run"):
                             total += await harvest_members(client, acc, ch)   # members import sirf ek baar per channel (privacy-heavy)
                             await asyncio.sleep(random.randint(5, 12))
                     except FloodWaitError as e:
@@ -1708,7 +1852,7 @@ async def harvester_engine():
                 except Exception as e:
                     logger.warning(f"scorer ({acc}): {type(e).__name__}: {e}")
                 await db.accounts_pool.update_one({"account_id": acc}, {"$set": {"last_harvest_time": now_ts()}, "$inc": {"total_harvested": total}})
-                await db.system_config.update_one({"_id": "config"}, {"$set": {"harvest_last_round": now_ts()}})
+                await db.system_config.update_one({"_id": hsec["config_id"]}, {"$set": {"harvest_last_round": now_ts()}})
                 logger.info(f"🕷️ Round done +{total}. Next in {Config.HARVEST_INTERVAL_SECONDS // 60} min")
             except DEAD_SESSION_ERRORS as e:
                 await mark_session_dead(acc, type(e).__name__)
@@ -1772,17 +1916,17 @@ async def inject_session(client: TelegramClient, acc: str, account: dict) -> tup
         if not doc:
             return done, "queue_low"   # v5.8: sirf usable (username) list se add; bina-username docs 'unusable' me rehte hain
         uid = doc["user_id"]
-        if await db.master_blacklist.find_one({"user_id": uid}):
-            await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {"status": "added"}})
+        if await sec_col("blacklist").find_one({"user_id": uid}):
+            await sec_col("queue").update_one({"_id": doc["_id"]}, {"$set": {"status": "added"}})
             continue
-        if await db.blocked_users.find_one({"user_id": uid}, {"_id": 1}):
-            await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {"status": "blocked", "reason": "in_block_list"}})
+        if await sec_col("blocked").find_one({"user_id": uid}, {"_id": 1}):
+            await sec_col("queue").update_one({"_id": doc["_id"]}, {"$set": {"status": "blocked", "reason": "in_block_list"}})
             continue
         # human: thoda "dekhna" pehle
         await asyncio.sleep(random.uniform(3, 9))
         user = await resolve_entity(client, doc)
         if not user:
-            await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {"status": "invalid", "reason": "unresolvable"}})
+            await sec_col("queue").update_one({"_id": doc["_id"]}, {"$set": {"status": "invalid", "reason": "unresolvable"}})
             continue
         # v5.9 JIT re-score: abhi-abhi resolve hua user = taaza last-seen. Low → skip (low_quality), slot kisi behtar ko.
         fresh = score_doc_fields(user, uid, doc.get("username"), doc.get("name"), doc.get("source_channel"), doc.get("last_msg_at"), doc.get("msg_count") or 0,
@@ -1791,7 +1935,7 @@ async def inject_session(client: TelegramClient, acc: str, account: dict) -> tup
         if fresh["score"] < Config.QUALITY_MIN and lane != "low" and low_skips < 6:
             low_skips += 1
             attempts -= 1   # low skip session ka attempt nahi khata
-            await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {**fresh, "status": "pending"}, "$unset": {"processing_at": "", "processing_by": ""}})
+            await sec_col("queue").update_one({"_id": doc["_id"]}, {"$set": {**fresh, "status": "pending"}, "$unset": {"processing_at": "", "processing_by": ""}})
             logger.info(f"🎯 [{acc}] skip {uid} (@{doc.get('username')}) score {fresh['score']} < {Config.QUALITY_MIN}")
             await asyncio.sleep(random.uniform(2, 5))
             continue
@@ -1799,7 +1943,7 @@ async def inject_session(client: TelegramClient, acc: str, account: dict) -> tup
         if fresh.get("tg_status") not in ALLOWED_ADD_STATUSES and status_skips < 8:
             status_skips += 1
             attempts -= 1
-            await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {**fresh, "status": "pending", "not_before": now_ts() + 7 * 86400}, "$unset": {"processing_at": "", "processing_by": ""}})
+            await sec_col("queue").update_one({"_id": doc["_id"]}, {"$set": {**fresh, "status": "pending", "not_before": now_ts() + 7 * 86400}, "$unset": {"processing_at": "", "processing_by": ""}})
             logger.info(f"🎛 [{acc}] skip {uid} (@{doc.get('username')}) — tg_status={fresh.get('tg_status')} not in allowed buckets")
             await asyncio.sleep(random.uniform(2, 5))
             continue
@@ -1807,11 +1951,11 @@ async def inject_session(client: TelegramClient, acc: str, account: dict) -> tup
         if fresh.get("tg_status") in ACTIVE_STATUSES and active_skips < 8 and await active_quota_exceeded():
             active_skips += 1
             attempts -= 1
-            await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {**fresh, "status": "pending", "not_before": now_ts() + 86400}, "$unset": {"processing_at": "", "processing_by": ""}})
+            await sec_col("queue").update_one({"_id": doc["_id"]}, {"$set": {**fresh, "status": "pending", "not_before": now_ts() + 86400}, "$unset": {"processing_at": "", "processing_by": ""}})
             logger.info(f"🎛 [{acc}] skip {uid} (@{doc.get('username')}) — active quota full today")
             await asyncio.sleep(random.uniform(2, 5))
             continue
-        await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": fresh})
+        await sec_col("queue").update_one({"_id": doc["_id"]}, {"$set": fresh})
         # v5.11 human-like: kabhi-kabhi profile khol ke dekhna, phir add
         if random.random() < 0.5:
             try:
@@ -1823,9 +1967,9 @@ async def inject_session(client: TelegramClient, acc: str, account: dict) -> tup
         # Telegram InviteToChannel unpe silently "ok" deta hai (na error, na missing_invitees) → fake count, slot waste.
         try:
             await client(GetParticipantRequest(target, user))
-            await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {"status": "already_member", "checked_at": now_ts()}})
+            await sec_col("queue").update_one({"_id": doc["_id"]}, {"$set": {"status": "already_member", "checked_at": now_ts()}})
             try:
-                await db.master_blacklist.insert_one({"user_id": uid, "added_by": "already_member", "added_at": 0, "seen_at": now_ts()})
+                await sec_col("blacklist").insert_one({"user_id": uid, "added_by": "already_member", "added_at": 0, "seen_at": now_ts()})
             except Exception:
                 pass
             logger.info(f"↩️ {uid} already in group — skip (not counted)")
@@ -1839,10 +1983,10 @@ async def inject_session(client: TelegramClient, acc: str, account: dict) -> tup
         if ok:
             done += 1
             try:
-                await db.master_blacklist.insert_one({"user_id": uid, "added_by": acc, "added_at": now_ts()})
+                await sec_col("blacklist").insert_one({"user_id": uid, "added_by": acc, "added_at": now_ts()})
             except Exception:
                 pass
-            await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {"status": "added", "added_by": acc, "added_at": now_ts()}})
+            await sec_col("queue").update_one({"_id": doc["_id"]}, {"$set": {"status": "added", "added_by": acc, "added_at": now_ts()}})
             await db.accounts_pool.update_one({"account_id": acc}, {"$inc": {"daily_adds": 1, "total_added": 1}, "$set": {"last_used": now_ts()}})
             await log_event("add", acc, user_id=uid, st=fresh.get("tg_status"))
             if fresh.get("tg_status") in ACTIVE_STATUSES:
@@ -1854,7 +1998,7 @@ async def inject_session(client: TelegramClient, acc: str, account: dict) -> tup
                 await asyncio.sleep(gap)
             continue
         if code.startswith("skip_user"):
-            await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {"status": "invalid", "reason": code}})
+            await sec_col("queue").update_one({"_id": doc["_id"]}, {"$set": {"status": "invalid", "reason": code}})
             await asyncio.sleep(random.uniform(5, 15))
             continue
         logger.warning(f"❌ [{acc}] {uid}: {code}")
@@ -1863,10 +2007,10 @@ async def inject_session(client: TelegramClient, acc: str, account: dict) -> tup
             # v5.8.3: pehle SpamBot se poocho. Account clean (= group per-inviter throttle) aur target pehli baar → target nirdosh,
             #         block nahi; 2 din baad ke liye wapas queue me (not_before, taaki re-pend hokar phir pehla na uthe — 17 Sep wala case).
             #         Wahi target doosri baar flood karaye (magnet) ya SpamBot limited/flagged/unknown bole → block.
-            prior = bool(await db.blocked_users.find_one({"user_id": uid}, {"_id": 1})) or int(doc.get("throttle_hits") or 0) >= 1
+            prior = bool(await sec_col("blocked").find_one({"user_id": uid}, {"_id": 1})) or int(doc.get("throttle_hits") or 0) >= 1
             st, verdict = await handle_flood(client, acc, code, repeat_target=prior)
             if verdict == "ok" and not prior:
-                await db.scraped_queue.update_one({"_id": doc["_id"]}, {
+                await sec_col("queue").update_one({"_id": doc["_id"]}, {
                     "$set": {"status": "pending", "last_flood_at": now_ts(), "not_before": now_ts() + 2 * 86400},
                     "$inc": {"throttle_hits": 1, "score": -30}, "$unset": {"processing_at": "", "processing_by": ""}})   # v5.9.3: score −30 → top pe wapas nahi
                 await log_event("requeue", acc, user_id=uid, code=code, note="group throttle (SpamBot clean) — target not blocked")
@@ -1875,11 +2019,11 @@ async def inject_session(client: TelegramClient, acc: str, account: dict) -> tup
                 await block_user(uid, doc, acc, code if verdict != "ok" else f"{code} (repeat target)")
             return done, "flood"
         if code.startswith("admin_required"):
-            await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {"status": "pending"}, "$unset": {"processing_at": "", "processing_by": ""}})
+            await sec_col("queue").update_one({"_id": doc["_id"]}, {"$set": {"status": "pending"}, "$unset": {"processing_at": "", "processing_by": ""}})
             await set_state(acc, STATE_RESTING, code, rest_until=now_ts() + 6 * 3600)
             return done, "admin_required"
         # generic error (bad hash, deleted user, etc.) → user invalid, session CONTINUES
-        await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {"status": "invalid", "reason": code[:80]}})
+        await sec_col("queue").update_one({"_id": doc["_id"]}, {"$set": {"status": "invalid", "reason": code[:80]}})
         await asyncio.sleep(random.uniform(5, 15))
     return done, "ok" if done else "no_adds"
 
@@ -1888,7 +2032,11 @@ async def injector_engine():
     logger.info("💉 Injector started (human-paced)")
     while is_engine_running:
         try:
-            await heartbeat("injector", pace=Config.PACE, cap=Config.GLOBAL_MAX_ADDS_PER_DAY)
+            # v5.15: calendar-date lock. 18 Dec 2026 agri, 19 Dec general, alternate.
+            ikey = current_add_section()
+            set_active_section(ikey)
+            apply_section_runtime(ikey)
+            await heartbeat("injector", pace=Config.PACE, cap=Config.GLOBAL_MAX_ADDS_PER_DAY, section=ikey, target=(active_section().get("target") or Config.TARGET_GROUP))
             await lifecycle_tick()
             if await is_paused() or not in_active_hours():
                 await asyncio.sleep(600)
@@ -1902,7 +2050,7 @@ async def injector_engine():
                 logger.info(f"🧯 global cap {today}/{Config.GLOBAL_MAX_ADDS_PER_DAY}; sleeping 1h")
                 await asyncio.sleep(3600)
                 continue
-            if await db.scraped_queue.count_documents({"status": "pending"}) == 0:
+            if await sec_col("queue").count_documents({"status": "pending"}) == 0:
                 await asyncio.sleep(600)
                 continue
             if random.random() < Config.IDLE_TURN_PROB:
@@ -1995,7 +2143,7 @@ async def pick_dm_target(acc: str):
     for lane, extra in (("hot", {"score": {"$gte": Config.DM_MIN_SCORE}, "tg_status": {"$in": list(ACTIVE_STATUSES)}}),
                         ("warm", {"score": {"$gte": Config.DM_MIN_SCORE}, "last_online": {"$gte": now - Config.DM_RECENT_ONLINE_DAYS * 86400}}),
                         ("any", {"score": {"$gte": Config.DM_MIN_SCORE}})):
-        doc = await db.scraped_queue.find_one_and_update({**base, **extra}, {"$set": {"dm_status": "processing", "dm_by": acc, "dm_at": now}},
+        doc = await sec_col("queue").find_one_and_update({**base, **extra}, {"$set": {"dm_status": "processing", "dm_by": acc, "dm_at": now}},
                                                          sort=[("score", DESCENDING)], return_document=ReturnDocument.AFTER)
         if doc:
             return doc, lane
@@ -2003,7 +2151,7 @@ async def pick_dm_target(acc: str):
 
 
 async def dm_release(doc, status: str, reason: str = "", **extra):
-    await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {"dm_status": status, "dm_reason": reason[:80], "dm_at": now_ts(), **extra}})
+    await sec_col("queue").update_one({"_id": doc["_id"]}, {"$set": {"dm_status": status, "dm_reason": reason[:80], "dm_at": now_ts(), **extra}})
 
 
 async def dm_invite_link(client: TelegramClient, acc: str, account: dict, target) -> str:
@@ -2064,7 +2212,7 @@ async def dm_check_replies(client: TelegramClient, acc: str):
             if not d.is_user or not d.unread_count or not d.message or d.message.out:
                 continue
             uid = d.entity.id
-            doc = await db.scraped_queue.find_one({"user_id": uid, "dm_status": {"$in": ["sent", "replied", "joined"]}}, {"_id": 1, "username": 1, "name": 1, "dm_status": 1})
+            doc = await sec_col("queue").find_one({"user_id": uid, "dm_status": {"$in": ["sent", "replied", "joined"]}}, {"_id": 1, "username": 1, "name": 1, "dm_status": 1})
             if not doc:
                 continue
             text = (d.message.message or "").strip()
@@ -2085,13 +2233,13 @@ async def dm_check_replies(client: TelegramClient, acc: str):
 async def dm_verify_joins(client: TelegramClient, acc: str, target, budget: int = 12):
     """24h+ purane 'sent' DMs ke liye GetParticipant → joined? (per session max `budget` checks)."""
     cutoff = now_ts() - 24 * 3600
-    cur = db.scraped_queue.find({"dm_by": acc, "dm_status": {"$in": ["sent", "replied"]}, "dm_at": {"$lt": cutoff},
+    cur = sec_col("queue").find({"dm_by": acc, "dm_status": {"$in": ["sent", "replied"]}, "dm_at": {"$lt": cutoff},
                                  "$or": [{"dm_verified_at": {"$exists": False}}, {"dm_verified_at": {"$lt": now_ts() - 3 * 86400}}]}).limit(budget)
     async for doc in cur:
         try:
             ent = await resolve_entity(client, doc)
             if not ent:
-                await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {"dm_verified_at": now_ts()}})
+                await sec_col("queue").update_one({"_id": doc["_id"]}, {"$set": {"dm_verified_at": now_ts()}})
                 continue
             await client(GetParticipantRequest(target, ent))
             await dm_release(doc, "joined", "verified", dm_joined_at=now_ts(), dm_verified_at=now_ts())
@@ -2099,11 +2247,11 @@ async def dm_verify_joins(client: TelegramClient, acc: str, target, budget: int 
             await log_event("dm_joined", acc, user_id=doc["user_id"])
             logger.info(f"🎉 [dm] {doc['user_id']} joined via {acc}")
         except UserNotParticipantError:
-            await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {"dm_verified_at": now_ts()}})
+            await sec_col("queue").update_one({"_id": doc["_id"]}, {"$set": {"dm_verified_at": now_ts()}})
         except FloodWaitError:
             break
         except Exception:
-            await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {"dm_verified_at": now_ts()}})
+            await sec_col("queue").update_one({"_id": doc["_id"]}, {"$set": {"dm_verified_at": now_ts()}})
         await asyncio.sleep(random.uniform(3, 8))
 
 
@@ -2126,7 +2274,7 @@ async def dm_session(client: TelegramClient, acc: str, account: dict) -> tuple[i
         if not doc:
             return done, "queue_empty"
         uid = doc["user_id"]
-        if await db.blocked_users.find_one({"user_id": uid}, {"_id": 1}) or await db.master_blacklist.find_one({"user_id": uid}, {"_id": 1}):
+        if await sec_col("blocked").find_one({"user_id": uid}, {"_id": 1}) or await sec_col("blacklist").find_one({"user_id": uid}, {"_id": 1}):
             await dm_release(doc, "skipped", "blocked_or_added")
             continue
         user = await resolve_entity(client, doc)
@@ -2155,11 +2303,11 @@ async def dm_session(client: TelegramClient, acc: str, account: dict) -> tuple[i
                 pass
             msg = await client.send_message(user, dm_render(getattr(user, "first_name", None) or doc.get("name"), link), link_preview=True)
         except PeerFloodError:
-            await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$unset": {"dm_status": "", "dm_by": "", "dm_reason": ""}})
+            await sec_col("queue").update_one({"_id": doc["_id"]}, {"$unset": {"dm_status": "", "dm_by": "", "dm_reason": ""}})
             st = await dm_handle_flood(client, acc, "flood_peer")
             return done, "flood"
         except FloodWaitError as e:
-            await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$unset": {"dm_status": "", "dm_by": "", "dm_reason": ""}})
+            await sec_col("queue").update_one({"_id": doc["_id"]}, {"$unset": {"dm_status": "", "dm_by": "", "dm_reason": ""}})
             if e.seconds > 1800:
                 st = await dm_handle_flood(client, acc, f"flood_wait_{e.seconds}")
                 return done, "flood"
@@ -2191,6 +2339,7 @@ async def messenger_engine():
     logger.info("✉️ Messenger (DM track) started")
     while is_engine_running:
         try:
+            set_active_section("agri")   # DM track account-level process; agri collections/override lock
             await heartbeat("messenger")
             if await is_paused() or not dm_in_hours():
                 await asyncio.sleep(600)
@@ -2247,9 +2396,9 @@ async def build_dm_status() -> str:
     joined = await db.events.count_documents({"kind": "dm_joined", "t": {"$gt": d0}})
     replied = await db.events.count_documents({"kind": "dm_reply", "t": {"$gt": d0}})
     floods = await db.events.count_documents({"kind": "dm_flood", "t": {"$gt": d0}})
-    tot_sent = await db.scraped_queue.count_documents({"dm_status": {"$in": ["sent", "replied", "joined"]}})
-    tot_join = await db.scraped_queue.count_documents({"dm_status": "joined"})
-    pool = await db.scraped_queue.count_documents({"dm_status": {"$exists": False}, "username": {"$nin": [None, ""]}, "score": {"$gte": Config.DM_MIN_SCORE},
+    tot_sent = await sec_col("queue").count_documents({"dm_status": {"$in": ["sent", "replied", "joined"]}})
+    tot_join = await sec_col("queue").count_documents({"dm_status": "joined"})
+    pool = await sec_col("queue").count_documents({"dm_status": {"$exists": False}, "username": {"$nin": [None, ""]}, "score": {"$gte": Config.DM_MIN_SCORE},
                                                    "status": "invalid", "reason": {"$regex": "privacy|UserPrivacyRestricted", "$options": "i"}})
     pu = await dm_paused_until()
     lines = [f"✉️ *DM track* {VERSION} | {'PAUSED' if pu == float('inf') else ('breaker till ' + ist(pu)) if pu > now_ts() else 'running'} | {'hrs' if dm_in_hours() else 'off-hours'} ({Config.DM_ACTIVE_HOURS_IST} IST)",
@@ -2395,6 +2544,7 @@ async def warmup_engine():
     logger.info("🌱 Warm-up engine started")
     while is_engine_running:
         try:
+            set_active_section("agri")   # warm-up account-level process; agri collections/override lock
             await heartbeat("warmup")
             if not warmup_in_hours() or await is_paused():
                 await asyncio.sleep(900)
@@ -2532,9 +2682,15 @@ def _status_display_name(a: dict) -> str:
 
 
 async def build_status() -> str:
-    cfg = await db.system_config.find_one({"_id": "config"}) or {}
+    old = active_key()
+    add_key = current_add_section()
+    cfg = await db.system_config.find_one({"_id": SECTIONS[add_key]["config_id"]}) or {}
     br = float(cfg.get("breaker_until") or 0)
+    set_active_section(add_key)
+    apply_section_runtime(add_key)
     today = await global_adds_today()
+    section_line = (f"📆 add-day *{SECTIONS[add_key]['label']}* → `{SECTIONS[add_key]['target'] or Config.TARGET_GROUP}` "
+                    f"(18 Dec 2026 = agri, alternate; config `{SECTIONS[add_key]['config_id']}`)")
     # Read only fields needed for the report; never include session strings or phone fields.
     projection = {"account_id": 1, "name": 1, "first_name": 1, "last_name": 1, "tg_username": 1,
                   "state": 1, "duplicate": 1, "duplicate_of": 1, "tier": 1, "locked_by": 1,
@@ -2548,10 +2704,11 @@ async def build_status() -> str:
         k = "dup" if a.get("duplicate") else a.get("state", "?")
         counts[k] = counts.get(k, 0) + 1
         name_by_id[a.get("account_id")] = _status_display_name(a)
-    pending = await db.scraped_queue.count_documents({"status": "pending"})
+    pending = await sec_col("queue").count_documents({"status": "pending"})
     lines = [f"📊 **Engine {VERSION}**",
+             section_line,
              f"⏸ {'PAUSED' if await is_paused() else 'running'} | 🔌 breaker {ist(br) if br > now_ts() else 'off'} | 🕐 {'active hrs' if in_active_hours() else 'night'}",
-             f"⚙️ pace {Config.PACE} | 📈 adds 24h: {today}/{Config.GLOBAL_MAX_ADDS_PER_DAY} | 📥 usable {await db.scraped_queue.count_documents({'status': 'pending', 'username': {'$nin': [None, '']}})} (pending {pending}) | ✅ total {await db.master_blacklist.count_documents({})} | 🚫 blocked {await db.blocked_users.count_documents({})}",
+             f"⚙️ pace {Config.PACE} | 📈 adds 24h: {today}/{Config.GLOBAL_MAX_ADDS_PER_DAY} | 📥 usable {await sec_col("queue").count_documents({'status': 'pending', 'username': {'$nin': [None, '']}})} (pending {pending}) | ✅ total {await sec_col("blacklist").count_documents({})} | 🚫 blocked {await sec_col("blocked").count_documents({})}",
              " ".join(f"{STATE_ICON.get(k, '•')}{k}:{v}" for k, v in sorted(counts.items())),
              f"🌱 warm-up: {await db.accounts_pool.count_documents({'state': STATE_WARMING})} account(s)  (`warmup` for detail)",
              f"✉️ DM today: sent {await dm_sent_today()} · joined {await db.events.count_documents({'kind': 'dm_joined', 't': {'$gt': ist_day_start_ts()}})}  (`dm` for detail)", ""]
@@ -2579,6 +2736,8 @@ async def build_status() -> str:
             lines.append(f"{STATE_ICON.get(st, '•')} `{label}` {st}{extra} | ✉️ dmT{a.get('dm_tier', 1)} {a.get('dm_daily', 0)}/{dm_cap(a)} → joined {a.get('dm_joined', 0)} | strikes {a.get('strikes', 0)}{lock}")
             continue
         lines.append(f"{STATE_ICON.get(st, '•')} `{label}` {st}{extra} | T{t} {a.get('daily_adds', 0)}/{Config.TIER_DAILY.get(t, 2)} | strikes {a.get('strikes', 0)}{advs}{lock}")
+    set_active_section(old)
+    apply_section_runtime(old)
     return "\n".join(lines)
 
 
@@ -2591,6 +2750,17 @@ def _parse_admin_command(raw_text: str) -> list[str]:
     return [command] + [token.lower() for token in tokens[1:]]
 
 
+def _admin_section_context(parts: list[str]) -> str:
+    """Optional `agri|general` argument: `cap general 250`, `harvest general`, `mix agri 20,50,30`.
+    Default = aaj ka add-section. Handler task ka ContextVar set hota hai, isliye dono sections control ho sakte hain."""
+    key = current_add_section()
+    if len(parts) > 1 and parts[1] in SECTIONS:
+        key = parts.pop(1)
+    set_active_section(key)
+    apply_section_runtime(key)
+    return key
+
+
 if admin_client:
     @admin_client.on(events.NewMessage(incoming=True))
     async def admin_handler(event):
@@ -2600,22 +2770,31 @@ if admin_client:
         if not parts:
             return
         c = parts[0]
+        # Section commands: optional 2nd token `agri|general`; default aaj ka add-day.
+        # Account-only commands (dm/warmup/revive/role/...) section-independent hain.
+        section_cmds = {"pause", "resume", "breaker", "cap", "pace", "harvest", "channel",
+                        "blocked", "blocklist", "block", "unblock", "mix", "quality"}
+        section_key = _admin_section_context(parts) if c in section_cmds else "agri"
+        if c not in section_cmds:
+            set_active_section("agri")
+            apply_section_runtime("agri")
+        cid = active_section()["config_id"]
         if c == "status":
             await event.reply(await build_status())
         elif c == "pause":
-            await db.system_config.update_one({"_id": "config"}, {"$set": {"is_paused": True}})
-            await event.reply("⏸ paused")
+            await db.system_config.update_one({"_id": cid}, {"$set": {"is_paused": True}})
+            await event.reply(f"⏸ `{section_key}` paused")
         elif c == "resume":
-            await db.system_config.update_one({"_id": "config"}, {"$set": {"is_paused": False}})
-            await event.reply("▶️ resumed")
+            await db.system_config.update_one({"_id": cid}, {"$set": {"is_paused": False}})
+            await event.reply(f"▶️ `{section_key}` resumed")
         elif c == "spamcheck":
             await event.reply("🩺 SpamBot sweep on all accounts (3-6 min)…")
             await db.accounts_pool.update_many({}, {"$unset": {"spambot_checked_at": ""}})
             await health_sweep()
             await event.reply(await build_status())
         elif c == "breaker" and len(parts) == 2 and parts[1] == "reset":
-            await db.system_config.update_one({"_id": "config"}, {"$set": {"breaker_until": 0, "flood_events": []}})
-            await event.reply("🔌 breaker reset")
+            await db.system_config.update_one({"_id": cid}, {"$set": {"breaker_until": 0, "flood_events": []}})
+            await event.reply(f"🔌 `{section_key}` breaker reset")
         elif c == "revive" and len(parts) == 2:
             r = await db.accounts_pool.update_one({"account_id": parts[1]}, {"$set": {
                 "state": STATE_PROBATION, "tier": 1, "probation_until": now_ts() + Config.PROBATION_DAYS * 86400,
@@ -2626,14 +2805,17 @@ if admin_client:
             r = await db.accounts_pool.update_one({"account_id": parts[1]}, {"$set": {"tier": max(1, min(4, int(parts[2])))}})
             await event.reply("✅ tier set" if r.matched_count else "❌ not found")
         elif c == "cap" and len(parts) == 2 and parts[1].isdigit():
-            Config.GLOBAL_MAX_ADDS_PER_DAY = int(parts[1])
-            await db.system_config.update_one({"_id": "config"}, {"$set": {"cap_override": int(parts[1])}}, upsert=True)
-            await event.reply(f"✅ global cap = {Config.GLOBAL_MAX_ADDS_PER_DAY}/day (DB me saved, dono instances follow karenge)")
+            cap_val = int(parts[1])
+            Config.GLOBAL_MAX_ADDS_PER_DAY = cap_val
+            SECTIONS[section_key]["daily_cap"] = cap_val
+            await db.system_config.update_one({"_id": cid}, {"$set": {"cap_override": cap_val, "daily_cap": cap_val}}, upsert=True)
+            await event.reply(f"✅ `{section_key}` cap = {cap_val}/day (DB me saved)")
         elif c == "pace" and len(parts) == 2 and parts[1] in Config.PACE_PROFILES:
-            await db.system_config.update_one({"_id": "config"}, {"$set": {"pace": parts[1], "pace_set_by": "admin"}, "$unset": {"cap_override": ""}}, upsert=True)
+            await db.system_config.update_one({"_id": cid}, {"$set": {"pace": parts[1], "pace_set_by": "admin"}, "$unset": {"cap_override": ""}}, upsert=True)
             await db.agent_state.update_one({"_id": "pace_governor"}, {"$set": {"manual_safe": parts[1] == "safe", "downgraded_at": 0}}, upsert=True)
             Config.apply_pace(parts[1])
-            await event.reply(f"⚙️ pace = *{Config.PACE}*\n{Config.ADDS_PER_SESSION} adds/session, gap {Config.IN_SESSION_GAP[0]}-{Config.IN_SESSION_GAP[1]}s, same account gap {Config.SAME_ACCOUNT_MIN_GAP//60} min\n"
+            apply_section_runtime(section_key)
+            await event.reply(f"⚙️ `{section_key}` pace = *{Config.PACE}*\n{Config.ADDS_PER_SESSION} adds/session, gap {Config.IN_SESSION_GAP[0]}-{Config.IN_SESSION_GAP[1]}s, same account gap {Config.SAME_ACCOUNT_MIN_GAP//60} min\n"
                               f"tier daily: {Config.TIER_DAILY}\nglobal cap: {Config.GLOBAL_MAX_ADDS_PER_DAY}/day\n"
                               + ("⚠️ fast: limit aayi to wo account khud tier neeche + safe pace pe girega" if Config.PACE == "fast" else ""))
         elif c == "pace":
@@ -2659,49 +2841,49 @@ if admin_client:
             await event.reply("\n".join(lines))
         elif c == "harvest":
             if len(parts) == 2 and parts[1] == "now":
-                await db.system_config.update_one({"_id": "config"}, {"$set": {"harvest_last_round": 0}})
-                await event.reply("🕷️ next round within 10 min")
+                await db.system_config.update_one({"_id": cid}, {"$set": {"harvest_last_round": 0}})
+                await event.reply(f"🕷️ `{section_key}` next round within 10 min")
                 return
-            cfg = await db.system_config.find_one({"_id": "config"}) or {}
+            cfg = await db.system_config.find_one({"_id": cid}) or {}
             last = float(cfg.get("harvest_last_round") or 0)
-            pending = await db.scraped_queue.count_documents({"status": "pending"})
+            pending = await sec_col("queue").count_documents({"status": "pending"})
             lines = [f"🕷️ last round {ist(last) if last else 'never'} | pending {pending}/{Config.QUEUE_TARGET_PENDING}", ""]
-            async for st in db.harvest_state.find().sort("channel", 1):
+            async for st in sec_col("harvest_state").find().sort("channel", 1):
                 lines.append(f"{'🚫' if st.get('disabled') else '•'} `{st['channel']}` ckpt={st.get('last_msg_id', 0)} users={st.get('total_users', 0)} runs={st.get('runs', 0)} fails={st.get('fail_count', 0)}")
             await event.reply("\n".join(lines))
         elif c == "channel" and len(parts) == 3:
             act, key = parts[1], _channel_key(parts[2])
             if act == "add":
-                await db.system_config.update_one({"_id": "config"}, {"$addToSet": {"source_channels": parts[2].lstrip("@")}})
+                await db.system_config.update_one({"_id": cid}, {"$addToSet": {"source_channels": parts[2].lstrip("@")}})
             elif act == "remove":
-                cfg = await db.system_config.find_one({"_id": "config"}) or {}
-                await db.system_config.update_one({"_id": "config"}, {"$set": {"source_channels": [x for x in cfg.get("source_channels", []) if _channel_key(x) != key]}})
+                cfg = await db.system_config.find_one({"_id": cid}) or {}
+                await db.system_config.update_one({"_id": cid}, {"$set": {"source_channels": [x for x in cfg.get("source_channels", []) if _channel_key(x) != key]}})
             elif act == "enable":
-                await db.harvest_state.update_one({"channel": key}, {"$set": {"disabled": False, "fail_count": 0}})
+                await sec_col("harvest_state").update_one({"channel": key}, {"$set": {"disabled": False, "fail_count": 0}})
             elif act == "reset":
-                await db.harvest_state.update_one({"channel": key}, {"$set": {"last_msg_id": 0, "disabled": False, "fail_count": 0}})
+                await sec_col("harvest_state").update_one({"channel": key}, {"$set": {"last_msg_id": 0, "disabled": False, "fail_count": 0}})
             elif act == "ok":
                 # v5.9.3: source quarantine galat laga → wapas (pending restore, bad flag off, harvest on, dobara auto-quarantine nahi)
-                raw = [x for x in await db.scraped_queue.distinct("source_channel", {"status": "unusable"}) if x and _channel_key(x) == key]
-                r = await db.scraped_queue.update_many({"status": "unusable", "source_channel": {"$in": raw}, "reason": {"$in": ["bad_source_auto", "foreign_source_quarantine_13nov"]}},
+                raw = [x for x in await sec_col("queue").distinct("source_channel", {"status": "unusable"}) if x and _channel_key(x) == key]
+                r = await sec_col("queue").update_many({"status": "unusable", "source_channel": {"$in": raw}, "reason": {"$in": ["bad_source_auto", "foreign_source_quarantine_13nov"]}},
                                                        {"$set": {"status": "pending"}, "$unset": {"reason": "", "quarantined_at": ""}})
-                await db.source_stats.update_one({"channel": key}, {"$set": {"manual_ok": True, "bad": False}, "$unset": {"quarantined_at": ""}}, upsert=True)
-                await db.harvest_state.update_one({"channel": key}, {"$set": {"disabled": False, "fail_count": 0}})
-                _SOURCE_STATS["at"] = 0
+                await sec_col("source_stats").update_one({"channel": key}, {"$set": {"manual_ok": True, "bad": False}, "$unset": {"quarantined_at": ""}}, upsert=True)
+                await sec_col("harvest_state").update_one({"channel": key}, {"$set": {"disabled": False, "fail_count": 0}})
+                _SOURCE_STATS["sections"][active_key()]["at"] = 0
                 await event.reply(f"✅ channel {key} restored: {r.modified_count} targets wapas pending")
                 return
             elif act == "bad":
                 # v5.9.3: manual quarantine
-                await refresh_source_stats(force=True)
-                d = _SOURCE_STATS["data"].setdefault(key, {"tried": 0, "added": 0, "limits": 0, "rate": 0.0, "flood_rate": 0.0})
-                await db.source_stats.update_one({"channel": key}, {"$set": {"bad": True, "manual_ok": False}, "$unset": {"quarantined_at": ""}}, upsert=True)
+                stats = await refresh_source_stats(force=True)
+                d = stats.setdefault(key, {"tried": 0, "added": 0, "limits": 0, "rate": 0.0, "flood_rate": 0.0})
+                await sec_col("source_stats").update_one({"channel": key}, {"$set": {"bad": True, "manual_ok": False}, "$unset": {"quarantined_at": ""}}, upsert=True)
                 await quarantine_sources([key], {key: d})
                 return
             await event.reply(f"✅ channel {act} {key}")
         elif c in ("blocked", "blocklist"):
-            n = await db.blocked_users.count_documents({})
+            n = await sec_col("blocked").count_documents({})
             rows = []
-            async for b in db.blocked_users.find().sort("blocked_at", -1).limit(15):
+            async for b in sec_col("blocked").find().sort("blocked_at", -1).limit(15):
                 rows.append(f"🚫 `{b['user_id']}` @{b.get('username') or '-'} | {b.get('reason', '')} | by {b.get('blocked_by', '')} | {ist(b.get('blocked_at', 0))}")
             await event.reply(f"🚫 *DO-NOT-TOUCH list: {n} users*\n" + ("\n".join(rows) if rows else "_khaali_"))
         elif c == "block":
@@ -2709,8 +2891,8 @@ if admin_client:
                 if len(parts) != 2:
                     raise ValueError("usage")
                 uid = int(parts[1])
-                await db.blocked_users.update_one({"user_id": uid}, {"$setOnInsert": {"user_id": uid, "blocked_at": now_ts(), "blocked_by": "admin", "reason": "manual"}, "$inc": {"hits": 1}}, upsert=True)
-                await db.scraped_queue.update_one({"user_id": uid}, {"$set": {"status": "blocked", "reason": "manual"}})
+                await sec_col("blocked").update_one({"user_id": uid}, {"$setOnInsert": {"user_id": uid, "blocked_at": now_ts(), "blocked_by": "admin", "reason": "manual"}, "$inc": {"hits": 1}}, upsert=True)
+                await sec_col("queue").update_one({"user_id": uid}, {"$set": {"status": "blocked", "reason": "manual"}})
                 await event.reply(f"🚫 `{uid}` blocked — koi account touch nahi karega")
             except Exception:
                 await event.reply("usage: `block <user_id>`")
@@ -2719,8 +2901,8 @@ if admin_client:
                 if len(parts) != 2:
                     raise ValueError("usage")
                 uid = int(parts[1])
-                r = await db.blocked_users.delete_one({"user_id": uid})
-                await db.scraped_queue.update_one({"user_id": uid, "status": "blocked"}, {"$set": {"status": "pending"}, "$unset": {"reason": ""}})
+                r = await sec_col("blocked").delete_one({"user_id": uid})
+                await sec_col("queue").update_one({"user_id": uid, "status": "blocked"}, {"$set": {"status": "pending"}, "$unset": {"reason": ""}})
                 await event.reply(f"✅ `{uid}` unblocked ({r.deleted_count})")
             except Exception:
                 await event.reply("usage: `unblock <user_id>`")
@@ -2728,11 +2910,13 @@ if admin_client:
             # v5.14.4: `mix` → current + pending supply per bucket; `mix 50,25,25` → set active:week:month; `mix quota 0|off` → unlimited
             if len(parts) == 3 and parts[1] == "quota" and (parts[2].isdigit() or parts[2] in ("off", "none", "unlimited")):
                 Config.ACTIVE_DAILY_QUOTA = 0 if not parts[2].isdigit() else int(parts[2])
-                await db.system_config.update_one({"_id": "config"}, {"$set": {"active_quota": Config.ACTIVE_DAILY_QUOTA}}, upsert=True)
+                SECTIONS[section_key]["active_quota"] = Config.ACTIVE_DAILY_QUOTA
+                await db.system_config.update_one({"_id": cid}, {"$set": {"active_quota": Config.ACTIVE_DAILY_QUOTA}}, upsert=True)
                 await event.reply("✅ active quota = unlimited (sirf % mix)" if Config.ACTIVE_DAILY_QUOTA <= 0 else f"✅ active quota = {Config.ACTIVE_DAILY_QUOTA}/din")
             elif len(parts) == 2 and re.fullmatch(r"\d{1,3},\d{1,3},\d{1,3}", parts[1]):
                 Config.ACTIVE_MIX = tuple(int(x) for x in parts[1].split(","))
-                await db.system_config.update_one({"_id": "config"}, {"$set": {"active_mix": list(Config.ACTIVE_MIX)}}, upsert=True)
+                SECTIONS[section_key]["mix"] = Config.ACTIVE_MIX
+                await db.system_config.update_one({"_id": cid}, {"$set": {"active_mix": list(Config.ACTIVE_MIX)}}, upsert=True)
                 await event.reply(f"✅ mix active:week:month = {Config.ACTIVE_MIX}")
             else:
                 base = {"status": "pending", "username": {"$nin": [None, ""]}, "score": {"$gte": Config.QUALITY_MIN}}
@@ -2740,33 +2924,33 @@ if admin_client:
                 q_txt = f"{used_act}/unlimited" if Config.ACTIVE_DAILY_QUOTA <= 0 else f"{used_act}/{Config.ACTIVE_DAILY_QUOTA}"
                 lines = [f"🎛 *Mix* active:week:month = {Config.ACTIVE_MIX} | active today {q_txt} (pending good per bucket)"]
                 for name, sts in _MIX_BUCKETS:
-                    lines.append(f"• {name}: {await db.scraped_queue.count_documents({**base, 'tg_status': {'$in': list(sts)}})}")
+                    lines.append(f"• {name}: {await sec_col("queue").count_documents({**base, 'tg_status': {'$in': list(sts)}})}")
                 since = ist_day_start_ts() - 6 * 86400
-                ids = [d["user_id"] async for d in db.master_blacklist.find({"added_at": {"$gt": since}, "added_by": {"$ne": "already_member"}}, {"user_id": 1})]
+                ids = [d["user_id"] async for d in sec_col("blacklist").find({"added_at": {"$gt": since}, "added_by": {"$ne": "already_member"}}, {"user_id": 1})]
                 got: dict = {}
-                async for r in db.scraped_queue.aggregate([{"$match": {"user_id": {"$in": ids}}}, {"$group": {"_id": "$tg_status", "n": {"$sum": 1}}}]):
+                async for r in sec_col("queue").aggregate([{"$match": {"user_id": {"$in": ids}}}, {"$group": {"_id": "$tg_status", "n": {"$sum": 1}}}]):
                     got[r["_id"]] = r["n"]
                 lines.append("7 din ke adds: " + ", ".join(f"{k or '?'} {v}" for k, v in sorted(got.items(), key=lambda x: -x[1])))
                 await event.reply("\n".join(lines))
         elif c.startswith("quality"):
             if len(parts) == 3 and parts[1] == "min" and parts[2].isdigit():
                 Config.QUALITY_MIN = max(0, min(100, int(parts[2])))
-                await db.system_config.update_one({"_id": "config"}, {"$set": {"quality_min": Config.QUALITY_MIN}}, upsert=True)
+                await db.system_config.update_one({"_id": cid}, {"$set": {"quality_min": Config.QUALITY_MIN}}, upsert=True)
                 await event.reply(f"✅ quality min = {Config.QUALITY_MIN}")
             else:
                 base = {"status": "pending", "username": {"$nin": [None, ""]}}
-                tot = await db.scraped_queue.count_documents(base)
-                uns = await db.scraped_queue.count_documents({**base, "score": {"$exists": False}})
-                good = await db.scraped_queue.count_documents({**base, "score": {"$gte": Config.QUALITY_MIN}})
+                tot = await sec_col("queue").count_documents(base)
+                uns = await sec_col("queue").count_documents({**base, "score": {"$exists": False}})
+                good = await sec_col("queue").count_documents({**base, "score": {"$gte": Config.QUALITY_MIN}})
                 hist = {}
-                async for r in db.scraped_queue.aggregate([{"$match": {**base, "score": {"$exists": True}}},
+                async for r in sec_col("queue").aggregate([{"$match": {**base, "score": {"$exists": True}}},
                                                            {"$bucket": {"groupBy": "$score", "boundaries": [0, 20, 30, 45, 60, 75, 101], "default": "x", "output": {"n": {"$sum": 1}}}}]):
                     hist[r["_id"]] = r["n"]
                 stats = await refresh_source_stats(force=True)
                 top = sorted(stats.items(), key=lambda kv: -kv[1]["tried"])[:10]
                 # added-today avg score
                 d0 = datetime.now(Config.IST).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-                sc_today = [d.get("score") async for d in db.scraped_queue.find({"status": "added", "added_at": {"$gt": d0}, "score": {"$exists": True}}, {"score": 1})]
+                sc_today = [d.get("score") async for d in sec_col("queue").find({"status": "added", "added_at": {"$gt": d0}, "score": {"$exists": True}}, {"score": 1})]
                 avg = round(sum(sc_today) / len(sc_today), 1) if sc_today else "-"
                 lines = [f"🎯 *Quality* (min {Config.QUALITY_MIN})",
                          f"usable {tot} | ✅ good {good} | ❓ unscored {uns} | ⬇️ low {tot - good - uns}",
@@ -2834,12 +3018,12 @@ if admin_client:
                 await log_event("role", acc_id, note=parts[2])
                 await event.reply(f"✅ `{acc_id}` → role *{parts[2]}* ({a.get('state')})")
         elif c in ("help", "start"):
-            await event.reply("`status` or `/status` · `spamcheck` `events [n]` `pause` `resume` `breaker reset`\n"
-                              "`revive <id>` `tier <id> <1-4>` `cap <n>` `pace safe|fast` `complain <id>` `delete <id>` `unlock`\n"
-                              "`harvest` `harvest now` `channel add|remove|enable|reset|bad|ok <name>`  (bad/ok = source quarantine v5.9.3)\n"
-                              "`blocked` `block <uid>` `unblock <uid>`  (DO-NOT-TOUCH list)\n"
-                              "`quality` `quality min <0-100>`  (v5.9 target scoring)\n"
-                              "`mix` `mix 50,25,25` `mix quota <n|off>`  (v5.14.4 target mix + optional active cap)\n"
+            await event.reply("`status` or `/status` · `spamcheck` `events [n]` `pause [agri|general]` `resume [agri|general]` `breaker [agri|general] reset`\n"
+                              "`revive <id>` `tier <id> <1-4>` `cap [agri|general] <n>` `pace [agri|general] safe|fast` `complain <id>` `delete <id>` `unlock`\n"
+                              "`harvest [agri|general]` `harvest [agri|general] now` `channel [agri|general] add|remove|enable|reset|bad|ok <name>`\n"
+                              "`blocked [agri|general]` `block [agri|general] <uid>` `unblock [agri|general] <uid>`  (DO-NOT-TOUCH list)\n"
+                              "`quality [agri|general]` `quality [agri|general] min <0-100>`  (target scoring)\n"
+                              "`mix [agri|general]` `mix [agri|general] 50,25,25` `mix [agri|general] quota <n|off>`  (target mix)\n"
                               "`dm` `dm pause|resume|preview|events` `dm tier <id> <n>` `dm link <id> <url>` `role <id> add|dm`  (v5.13 DM track)\n"
                               "`warmup` `warmup <id> <partner> [days]` `warmup stop <id>`  (v5.14 naye account ka warm-up)")
 
@@ -2899,7 +3083,18 @@ async def delayed_engine_start():
             Config.ACTIVE_MIX = tuple(int(x) for x in cfg0["active_mix"])
         if cfg0.get("active_quota") is not None:
             Config.ACTIVE_DAILY_QUOTA = int(cfg0["active_quota"])
-        logger.info(f"⚙️ pace={Config.PACE} | {Config.ADDS_PER_SESSION}/session | daily {Config.TIER_DAILY} | cap {Config.GLOBAL_MAX_ADDS_PER_DAY}")
+        # v5.15: general section overrides load (agri upar wala locked block unchanged).
+        cfg_gen = await db.system_config.find_one({"_id": "general_config"}) or {}
+        g = SECTIONS["general"]
+        if cfg_gen.get("daily_cap"):
+            g["daily_cap"] = int(cfg_gen["daily_cap"])
+        if cfg_gen.get("tier_daily"):
+            g["tier_daily"] = {int(k): int(v) for k, v in cfg_gen["tier_daily"].items()}
+        if cfg_gen.get("active_mix"):
+            g["mix"] = tuple(int(x) for x in cfg_gen["active_mix"])
+        if cfg_gen.get("active_quota") is not None:
+            g["active_quota"] = int(cfg_gen["active_quota"])
+        logger.info(f"⚙️ agri pace={Config.PACE} cap={Config.GLOBAL_MAX_ADDS_PER_DAY} | general cap={g['daily_cap']} mix={g['mix']} target={g['target']}")
         await migrate_legacy_statuses()
         try:
             await dedupe_identities()
@@ -2952,27 +3147,52 @@ async def root():
 
 @app.get("/health")
 async def health():
+    old = active_key()
     try:
         counts = {}
         async for a in db.accounts_pool.find({}, {"state": 1}):
             counts[a.get("state", "?")] = counts.get(a.get("state", "?"), 0) + 1
-        return {"ok": True, "version": VERSION, "states": counts, "adds_24h": await global_adds_today(),
-                "pending": await db.scraped_queue.count_documents({"status": "pending"}),
-                "pending_usable": await db.scraped_queue.count_documents({"status": "pending", "username": {"$nin": [None, ""]}}),
-                "pending_good": await db.scraped_queue.count_documents({"status": "pending", "username": {"$nin": [None, ""]}, "score": {"$gte": Config.QUALITY_MIN}}),
-                "pending_unscored": await db.scraped_queue.count_documents({"status": "pending", "username": {"$nin": [None, ""]}, "score": {"$exists": False}}),
-                "quality_min": Config.QUALITY_MIN,
-                "active_mix": list(Config.ACTIVE_MIX),
-                "active_quota": Config.ACTIVE_DAILY_QUOTA,
-                "tier_daily": Config.TIER_DAILY,
-                "unusable": await db.scraped_queue.count_documents({"status": "unusable"}),
+        sections = {}
+        for key, s in SECTIONS.items():
+            set_active_section(key)
+            cfg = await db.system_config.find_one({"_id": s["config_id"]}) or {}
+            sections[key] = {
+                "target": s["target"] or Config.TARGET_GROUP,
+                "config_id": s["config_id"],
+                "adds_today": await global_adds_today(),
+                "cap": s["daily_cap"] or Config.GLOBAL_MAX_ADDS_PER_DAY,
+                "pending": await sec_col("queue").count_documents({"status": "pending"}),
+                "pending_usable": await sec_col("queue").count_documents({"status": "pending", "username": {"$nin": [None, ""]}}),
+                "pending_good": await sec_col("queue").count_documents({"status": "pending", "username": {"$nin": [None, ""]}, "score": {"$gte": Config.QUALITY_MIN}}),
+                "pending_unscored": await sec_col("queue").count_documents({"status": "pending", "username": {"$nin": [None, ""]}, "score": {"$exists": False}}),
+                "unusable": await sec_col("queue").count_documents({"status": "unusable"}),
+                "quality_min": int(cfg.get("quality_min") or Config.QUALITY_MIN),
+                "active_mix": s["mix"] or list(Config.ACTIVE_MIX),
+                "active_quota": s["active_quota"] if s["active_quota"] is not None else Config.ACTIVE_DAILY_QUOTA,
+                "tier_daily": s["tier_daily"] or Config.TIER_DAILY,
+                "paused": bool(cfg.get("is_paused")),
+                "breaker": float(cfg.get("breaker_until") or 0) > now_ts(),
+            }
+        add_key = current_add_section()
+        active = sections[add_key]
+        return {"ok": True, "version": VERSION, "states": counts,
+                "active_section": add_key, "active_target": SECTIONS[add_key]["target"] or Config.TARGET_GROUP,
+                "sections": sections,
+                # backward-compatible top-level fields = aaj ke add-section ke
+                "adds_24h": active["adds_today"], "pending": active["pending"],
+                "pending_usable": active["pending_usable"], "pending_good": active["pending_good"],
+                "pending_unscored": active["pending_unscored"], "unusable": active["unusable"],
+                "quality_min": active["quality_min"], "active_mix": active["active_mix"],
+                "active_quota": active["active_quota"], "tier_daily": active["tier_daily"],
                 "dm_sent_today": await dm_sent_today(), "dm_accounts": await db.accounts_pool.count_documents({"roles": "dm"}),
                 "warming": await db.accounts_pool.count_documents({"state": STATE_WARMING}),
                 "admin_bot_configured": bool(admin_client),
                 "admin_bot_connected": bool(admin_client and admin_client.is_connected()),
-                "paused": await is_paused(), "breaker": await breaker_active(), "instance": Config.INSTANCE_ID}
+                "paused": active["paused"], "breaker": active["breaker"], "instance": Config.INSTANCE_ID}
     except Exception as e:
         return {"ok": False, "error": str(e)}
+    finally:
+        set_active_section(old)
 
 
 if __name__ == "__main__":
