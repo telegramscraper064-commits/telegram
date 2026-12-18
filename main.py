@@ -84,7 +84,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.14.3-status-names"
+VERSION = "5.14.4-mix-50-25-25"
 
 
 class Config:
@@ -147,12 +147,11 @@ class Config:
         cls.GLOBAL_MAX_ADDS_PER_DAY = cap_override if cap_override else prof["GLOBAL_CAP"]
     TIER_UP_DAYS = 7
     PROBATION_DAYS = int(os.getenv("PROBATION_DAYS", "2"))     # v5.10: 3 → 2
-    # v5.10 "member-count first": target mix per pick — active(online/recently) : week : month(+offline 7-30d), percent.
-    #   Jo add hote waqt dekhta hi nahi wo na report karta hai na nikalta hai (21 Nov: 80% adds 'recently' walon ke,
-    #   left 28%, ~3 report-limit/hafta). Kam-active log = member count badhe, limits ghaten.
-    ACTIVE_MIX = tuple(int(x) for x in os.getenv("ACTIVE_MIX", "20,50,30").split(","))
-    # v5.11: din me max itne online/recently (active) log add honge — baaki sab purane/kam-active. 0 = koi active nahi.
-    ACTIVE_DAILY_QUOTA = int(os.getenv("ACTIVE_DAILY_QUOTA", "10"))
+    # v5.14.4: target mix per pick — Active (online/recently) 50% : Week (last week) 25% : Month (last month/offline) 25%.
+    #   Active+Week = 75%, Month = 25%. Sirf inhi 3 buckets ke users add honge (empty/unknown skip).
+    ACTIVE_MIX = tuple(int(x) for x in os.getenv("ACTIVE_MIX", "50,25,25").split(","))
+    # v5.14.4: 0 = unlimited (koi daily active cap nahi, sirf % mix follow ho). Positive number = daily cap.
+    ACTIVE_DAILY_QUOTA = int(os.getenv("ACTIVE_DAILY_QUOTA", "0"))
 
     # ---------- v5.13 DM / invite-link track (role "dm" accounts only) ----------
     # Privacy-restricted users (add impossible) ko ek personal bilingual DM me group ka invite link.
@@ -1092,12 +1091,12 @@ def quality_score(uid: int, username: str | None, name: str | None, *, status: s
     # last seen
     # v5.10: active-bonus ulta — jo abhi online/recently hai wo add dekhte hi report/left karta hai; week/month wale
     #        zinda bhi hain aur chup bhi. (pehle recently 30 / week 15 / month 0)
-    if status in ("online", "recently"): parts["seen"] = 5
+    if status in ("online", "recently"): parts["seen"] = 15
     elif status == "week": parts["seen"] = 25
     elif status == "month": parts["seen"] = 20
     elif status == "offline":
         days = (now_ts() - last_online) / 86400 if last_online else 999
-        parts["seen"] = 5 if days < 3 else 25 if days < 7 else 18 if days < 30 else -20
+        parts["seen"] = 15 if days < 3 else 25 if days < 7 else 18 if days < 30 else -20
     elif status == "empty": parts["seen"] = -15
     else: parts["seen"] = -5      # unknown/hidden
     # activity in source group
@@ -1252,15 +1251,26 @@ def pick_mix_bucket() -> tuple[str, tuple]:
 
 
 ACTIVE_STATUSES = ("online", "recently")
+ALLOWED_ADD_STATUSES = ("online", "recently", "week", "month", "offline")
 
 
-async def active_quota_left() -> int:
-    """v5.11: aaj (IST) kitne active (online/recently) adds aur ho sakte hain. Counter system_config.config me
-    (`active_day`, `active_used`) — multi-instance safe ($inc)."""
+async def active_quota_used() -> int:
+    """Aaj (IST) kitne active (online/recently) adds hue."""
     cfg = await db.system_config.find_one({"_id": "config"}, {"active_day": 1, "active_used": 1}) or {}
     day = ist_day_start_ts()
-    used = int(cfg.get("active_used") or 0) if float(cfg.get("active_day") or 0) == day else 0
-    return max(0, Config.ACTIVE_DAILY_QUOTA - used)
+    return int(cfg.get("active_used") or 0) if float(cfg.get("active_day") or 0) == day else 0
+
+
+async def active_quota_left() -> int | None:
+    """v5.14.4: ACTIVE_DAILY_QUOTA <= 0 → None (unlimited, sirf % mix follow ho)."""
+    if Config.ACTIVE_DAILY_QUOTA <= 0:
+        return None
+    return max(0, Config.ACTIVE_DAILY_QUOTA - await active_quota_used())
+
+
+async def active_quota_exceeded() -> bool:
+    left = await active_quota_left()
+    return left is not None and left <= 0
 
 
 async def active_quota_use():
@@ -1271,13 +1281,12 @@ async def active_quota_use():
 
 
 async def pick_target(acc: str):
-    """Queue pick with quality: mix-bucket scored → any scored → unscored (oldest) → low (sirf jab kuch aur na ho).
-    v5.11: active quota khatam → online/recently kisi bhi lane me nahi uthte."""
+    """Queue pick with quality: mix-bucket (active/week/month) scored → any allowed scored → unscored (JIT filter) → allowed low.
+    v5.14.4: sirf ALLOWED_ADD_STATUSES (online/recently/week/month/offline) add hote hain; active cap <= 0 = unlimited."""
     base = {"status": "pending", "username": {"$nin": [None, ""]}, "not_before": {"$not": {"$gt": now_ts()}}}
     upd = {"$set": {"status": "processing", "processing_at": now_ts(), "processing_by": acc}}
-    no_active = await active_quota_left() <= 0
-    if no_active:
-        base["tg_status"] = {"$nin": list(ACTIVE_STATUSES)}
+    no_active = await active_quota_exceeded()
+    allowed = [s for s in ALLOWED_ADD_STATUSES if not (no_active and s in ACTIVE_STATUSES)]
     bucket, statuses = pick_mix_bucket()
     if no_active and bucket == "active":
         bucket, statuses = _MIX_BUCKETS[1]
@@ -1285,13 +1294,15 @@ async def pick_target(acc: str):
                                                      sort=[("score", DESCENDING), ("_id", ASCENDING)])
     if doc:
         return doc, f"mix:{bucket}"
-    doc = await db.scraped_queue.find_one_and_update({**base, "score": {"$gte": Config.QUALITY_MIN}}, upd, sort=[("score", DESCENDING), ("_id", ASCENDING)])
+    doc = await db.scraped_queue.find_one_and_update({**base, "score": {"$gte": Config.QUALITY_MIN}, "tg_status": {"$in": allowed}}, upd,
+                                                     sort=[("score", DESCENDING), ("_id", ASCENDING)])
     if doc:
         return doc, "scored"
     doc = await db.scraped_queue.find_one_and_update({**base, "score": {"$exists": False}}, upd, sort=[("_id", ASCENDING)])
     if doc:
         return doc, "unscored"
-    doc = await db.scraped_queue.find_one_and_update({**base, "score": {"$lt": Config.QUALITY_MIN}}, upd, sort=[("score", DESCENDING), ("_id", ASCENDING)])
+    doc = await db.scraped_queue.find_one_and_update({**base, "score": {"$lt": Config.QUALITY_MIN}, "tg_status": {"$in": allowed}}, upd,
+                                                     sort=[("score", DESCENDING), ("_id", ASCENDING)])
     return doc, "low"
 
 
@@ -1753,6 +1764,7 @@ async def inject_session(client: TelegramClient, acc: str, account: dict) -> tup
     max_attempts = todo * 3 + 2          # skips/unresolvable session ko nahi todte; sirf successful adds ginte hain
     low_skips = 0
     active_skips = 0
+    status_skips = 0
     while done < todo and attempts < max_attempts:
         attempts += 1
         # v5.9: quality-first pick (score desc) → unscored → low
@@ -1783,9 +1795,16 @@ async def inject_session(client: TelegramClient, acc: str, account: dict) -> tup
             logger.info(f"🎯 [{acc}] skip {uid} (@{doc.get('username')}) score {fresh['score']} < {Config.QUALITY_MIN}")
             await asyncio.sleep(random.uniform(2, 5))
             continue
-        # v5.11: fresh status active nikla par aaj ka active quota khatam → wapas queue (ab active bucket me), skip
-        # v5.11.1: skip cap 3 → 8 aur not_before +1 din (28 Nov: quota 10 par 16 active gaye — purane "week/month" docs JIT pe "recently" nikle)
-        if fresh.get("tg_status") in ACTIVE_STATUSES and active_skips < 8 and await active_quota_left() <= 0:
+        # v5.14.4: sirf Active (online/recently), Week (last week), Month (last month/offline) add honge; empty/unknown skip
+        if fresh.get("tg_status") not in ALLOWED_ADD_STATUSES and status_skips < 8:
+            status_skips += 1
+            attempts -= 1
+            await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {**fresh, "status": "pending", "not_before": now_ts() + 7 * 86400}, "$unset": {"processing_at": "", "processing_by": ""}})
+            logger.info(f"🎛 [{acc}] skip {uid} (@{doc.get('username')}) — tg_status={fresh.get('tg_status')} not in allowed buckets")
+            await asyncio.sleep(random.uniform(2, 5))
+            continue
+        # v5.11 / v5.14.4: active quota (agar > 0 set ho) khatam → wapas queue, skip
+        if fresh.get("tg_status") in ACTIVE_STATUSES and active_skips < 8 and await active_quota_exceeded():
             active_skips += 1
             attempts -= 1
             await db.scraped_queue.update_one({"_id": doc["_id"]}, {"$set": {**fresh, "status": "pending", "not_before": now_ts() + 86400}, "$unset": {"processing_at": "", "processing_by": ""}})
@@ -2706,18 +2725,20 @@ if admin_client:
             except Exception:
                 await event.reply("usage: `unblock <user_id>`")
         elif c.startswith("mix"):
-            # v5.10: `mix` → current + pending supply per bucket; `mix 20,50,30` → set active:week:month percent
-            if len(parts) == 3 and parts[1] == "quota" and parts[2].isdigit():
-                Config.ACTIVE_DAILY_QUOTA = int(parts[2])
+            # v5.14.4: `mix` → current + pending supply per bucket; `mix 50,25,25` → set active:week:month; `mix quota 0|off` → unlimited
+            if len(parts) == 3 and parts[1] == "quota" and (parts[2].isdigit() or parts[2] in ("off", "none", "unlimited")):
+                Config.ACTIVE_DAILY_QUOTA = 0 if not parts[2].isdigit() else int(parts[2])
                 await db.system_config.update_one({"_id": "config"}, {"$set": {"active_quota": Config.ACTIVE_DAILY_QUOTA}}, upsert=True)
-                await event.reply(f"✅ active quota = {Config.ACTIVE_DAILY_QUOTA}/din")
+                await event.reply("✅ active quota = unlimited (sirf % mix)" if Config.ACTIVE_DAILY_QUOTA <= 0 else f"✅ active quota = {Config.ACTIVE_DAILY_QUOTA}/din")
             elif len(parts) == 2 and re.fullmatch(r"\d{1,3},\d{1,3},\d{1,3}", parts[1]):
                 Config.ACTIVE_MIX = tuple(int(x) for x in parts[1].split(","))
                 await db.system_config.update_one({"_id": "config"}, {"$set": {"active_mix": list(Config.ACTIVE_MIX)}}, upsert=True)
                 await event.reply(f"✅ mix active:week:month = {Config.ACTIVE_MIX}")
             else:
                 base = {"status": "pending", "username": {"$nin": [None, ""]}, "score": {"$gte": Config.QUALITY_MIN}}
-                lines = [f"🎛 *Mix* active:week:month = {Config.ACTIVE_MIX} | active quota {Config.ACTIVE_DAILY_QUOTA - await active_quota_left()}/{Config.ACTIVE_DAILY_QUOTA} used today (pending good per bucket)"]
+                used_act = await active_quota_used()
+                q_txt = f"{used_act}/unlimited" if Config.ACTIVE_DAILY_QUOTA <= 0 else f"{used_act}/{Config.ACTIVE_DAILY_QUOTA}"
+                lines = [f"🎛 *Mix* active:week:month = {Config.ACTIVE_MIX} | active today {q_txt} (pending good per bucket)"]
                 for name, sts in _MIX_BUCKETS:
                     lines.append(f"• {name}: {await db.scraped_queue.count_documents({**base, 'tg_status': {'$in': list(sts)}})}")
                 since = ist_day_start_ts() - 6 * 86400
@@ -2818,7 +2839,7 @@ if admin_client:
                               "`harvest` `harvest now` `channel add|remove|enable|reset|bad|ok <name>`  (bad/ok = source quarantine v5.9.3)\n"
                               "`blocked` `block <uid>` `unblock <uid>`  (DO-NOT-TOUCH list)\n"
                               "`quality` `quality min <0-100>`  (v5.9 target scoring)\n"
-                              "`mix` `mix 20,50,30` `mix quota <n>`  (v5.10/11 target mix + active/din quota)\n"
+                              "`mix` `mix 50,25,25` `mix quota <n|off>`  (v5.14.4 target mix + optional active cap)\n"
                               "`dm` `dm pause|resume|preview|events` `dm tier <id> <n>` `dm link <id> <url>` `role <id> add|dm`  (v5.13 DM track)\n"
                               "`warmup` `warmup <id> <partner> [days]` `warmup stop <id>`  (v5.14 naye account ka warm-up)")
 
@@ -2866,6 +2887,14 @@ async def delayed_engine_start():
         Config.apply_pace(cfg0.get("pace") or Config.PACE, cfg0.get("cap_override"))
         if cfg0.get("quality_min") is not None:
             Config.QUALITY_MIN = int(cfg0["quality_min"])
+        if cfg0.get("mix_preset_ver") != "5.14.4":
+            await db.system_config.update_one(
+                {"_id": "config"},
+                {"$set": {"active_mix": list(Config.ACTIVE_MIX), "active_quota": Config.ACTIVE_DAILY_QUOTA, "mix_preset_ver": "5.14.4"}},
+                upsert=True,
+            )
+            cfg0["active_mix"] = list(Config.ACTIVE_MIX)
+            cfg0["active_quota"] = Config.ACTIVE_DAILY_QUOTA
         if cfg0.get("active_mix"):
             Config.ACTIVE_MIX = tuple(int(x) for x in cfg0["active_mix"])
         if cfg0.get("active_quota") is not None:

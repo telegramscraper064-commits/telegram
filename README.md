@@ -8,6 +8,11 @@ Agri-exam students ko source channels se harvest karke target supergroup (`agriq
 
 ---
 
+## v5.14.4-mix-50-25-25
+- Target mix updated to **50:25:25** — Active (`online`/`recently`) 50% + Week (`last week`) 25% (= 75%), Month (`last month`/`offline`) 25%.
+- `ACTIVE_DAILY_QUOTA` hard cap removed (default `0` = unlimited; only % mix governs). Bot: `mix quota off` / `mix quota <n>`.
+- Injector strictly filters to `online`, `recently`, `week`, `month`, `offline` (`empty`/`unknown` skipped at both queue pick and JIT resolve). One-time DB migration resets old `20,50,30` / `quota 10` on first boot.
+
 ## v5.14.3-status-names
 - Admin bot `status` output shows account names (username fallback) instead of phone/account IDs; phone fields are not selected for this report.
 
