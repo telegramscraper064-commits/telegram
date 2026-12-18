@@ -16,7 +16,7 @@ jobs:
           S2: ${{ secrets.SERVICE_ID_2 }}
         run: |
           python3 - <<'PY'
-          import json, os, urllib.request, urllib.error
+          import datetime as dt, json, os, urllib.parse, urllib.request, urllib.error
           def api(key, path):
               req = urllib.request.Request("https://api.render.com/v1" + path,
                     headers={"Authorization": f"Bearer {key}", "Accept": "application/json"})
@@ -35,16 +35,38 @@ jobs:
               print(f"== {name}: deploys status {st} ==")
               if not isinstance(deps, list) or not deps:
                   print(json.dumps(deps)[:1000]); continue
+              rows = []
               for row in deps:
                   d = row.get("deploy", {})
+                  rows.append(d)
                   print(json.dumps({"id": d.get("id"), "status": d.get("status"),
                                     "commit": (d.get("commit") or {}).get("id", "")[:12],
                                     "createdAt": d.get("createdAt"), "finishedAt": d.get("finishedAt")}))
-              did = deps[0].get("deploy", {}).get("id")
-              if did:
-                  for path in (f"/services/{sid}/deploys/{did}/logs", f"/services/{sid}/deploys/{did}"):
-                      st, body = api(key, path)
-                      text = body if isinstance(body, str) else json.dumps(body)
-                      print(f"-- {path} -> {st} --")
-                      print(text[-6000:])
+              did = rows[0].get("id")
+              st, ev = api(key, f"/services/{sid}/events?limit=20")
+              print(f"-- events -> {st} --")
+              print(json.dumps(ev)[:6000])
+              # Render log API is workspace-scoped: GET /logs?ownerId=...&resource=<sid>.
+              st, owners = api(key, "/owners")
+              owner = ""
+              if isinstance(owners, list) and owners:
+                  owner = (owners[0].get("owner") or {}).get("id", "")
+              print(f"-- owners -> {st} owner={owner} --")
+              if owner and did:
+                  def iso(s, delta):
+                      return (dt.datetime.fromisoformat(s.replace("Z", "+00:00")) + delta).isoformat().replace("+00:00", "Z")
+                  start = iso(rows[0]["createdAt"], dt.timedelta(minutes=-2))
+                  end = iso(rows[0].get("finishedAt") or rows[0]["createdAt"], dt.timedelta(minutes=2))
+                  for typ in ("build", "app"):
+                      q = urllib.parse.urlencode({"ownerId": owner, "resource": sid,
+                                                  "type": typ, "startTime": start,
+                                                  "endTime": end, "limit": 100,
+                                                  "direction": "forward"})
+                      st, body = api(key, "/logs?" + q)
+                      print(f"-- logs type={typ} -> {st} --")
+                      if isinstance(body, dict):
+                          for item in body.get("logs", []):
+                              print(item.get("timestamp", ""), item.get("message", ""))
+                      else:
+                          print(str(body)[:3000])
           PY
