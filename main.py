@@ -138,7 +138,7 @@ SECTIONS = {
         "source_stats": "general_source_stats",
         "blocked": "general_blocked_users",
         "daily_cap": 200,
-        "tier_daily": {1: 3, 2: 4, 3: 8, 4: 10},
+        "tier_daily": {"1": 3, "2": 4, "3": 8, "4": 10},
         "mix": (0, 0, 100),               # 100% inactive bucket (month/offline/empty/unknown)
         "active_quota": 0,                # unlimited active but mix weight 0
     },
