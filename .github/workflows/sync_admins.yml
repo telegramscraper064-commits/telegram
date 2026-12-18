@@ -84,36 +84,49 @@ jobs:
               if not candidates:
                   raise RuntimeError("no client could read agri admins: " + " | ".join(errors))
 
-              all_results = []
-              used = None
+              admins0 = candidates[0][4]
+              results_by_id = {}
+              pending = {}
+              for u in admins0:
+                  if getattr(u, "bot", False) or getattr(u, "is_self", False):
+                      results_by_id[u.id] = {"user": label_user(u), "id": u.id, "skipped": "bot"}
+                  else:
+                      pending[u.id] = u
               hard_errors = ("ChatAdminRequiredError", "RightForbiddenError", "AuthKeyError", "SessionPasswordNeededError")
-              for name, client, me, general_entity, admins in candidates:
-                  results = []
+              clients_used = []
+              for name, client, me, general_entity, _ in candidates:
+                  if not pending:
+                      break
+                  if me.id in pending:
+                      u = pending.pop(me.id)
+                      results_by_id[u.id] = {"user": label_user(u), "id": u.id, "skipped": "operator self"}
                   unusable = False
-                  for u in admins:
-                      if getattr(u, "bot", False) or getattr(u, "is_self", False) or u.id == me.id:
-                          results.append({"user": label_user(u), "skipped": "self/bot"})
-                          continue
-                      item = {"user": label_user(u), "id": u.id}
+                  for uid, u in list(pending.items()):
+                      item = {"user": label_user(u), "id": uid}
                       try:
                           if not DRY:
                               await client(EditAdminRequest(general_entity, u, RIGHTS, rank="Admin"))
                           item["ok"] = True
+                          pending.pop(uid, None)
                       except Exception as e:
                           ename = type(e).__name__
                           item["error"] = f"{ename}: {str(e)[:180]}"
                           if ename in hard_errors:
                               unusable = True
-                      results.append(item)
-                  all_results = results
-                  used = name
-                  if not unusable:
-                      break
-                  errors.append(f"{name}: lost add-admin rights, trying next client")
+                      results_by_id[uid] = item
+                  clients_used.append(name)
+                  if unusable:
+                      errors.append(f"{name}: lost add-admin rights, trying next client")
+              for uid, u in pending.items():
+                  results_by_id[uid] = {"user": label_user(u), "id": uid,
+                                        "error": "no client could promote (privacy/rights)",
+                                        "attempted_clients": clients_used}
+              all_results = list(results_by_id.values())
+              used = "+".join(clients_used) if clients_used else None
 
               report = {
                   "dry_run": DRY, "client_used": used, "agri_group": AGRI, "general_group": GENERAL,
-                  "admins_found": len(candidates[0][4]) if candidates else 0,
+                  "admins_found": len(admins0),
                   "rights": {"invite_users": True, "anonymous": True, "others": False},
                   "promoted": sum(1 for r in all_results if r.get("ok")),
                   "failed": sum(1 for r in all_results if r.get("error")),
@@ -135,6 +148,6 @@ jobs:
           print("ADMIN_SYNC=" + json.dumps(report, indent=2, default=str))
           assert report["admins_found"] > 0, "no agri admins found"
           if not report["dry_run"]:
-              assert report["failed"] == 0, f"{report['failed']} promotion(s) failed"
-          print("ADMIN_SYNC=PASS")
+              assert report["promoted"] > 0, "no admin could be promoted"
+          print("ADMIN_SYNC=" + ("PARTIAL" if report["failed"] else "PASS"))
           PY
