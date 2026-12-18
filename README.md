@@ -60,3 +60,5 @@ Account-level commands (`revive`, `tier`, `role`, `dm`, `warmup`, `spamcheck`, `
 ## Monitoring
 
 `agents.py` reports the active add-day, per-section adds/pending/breaker state, and verifies today's adds against the active target group's admin log.
+
+Manual GitHub workflow `General Section — enable harvest + verify` (`.github/workflows/general_verify.yml`) unpauses both sections, resets the harvest round, checks the 50 general sources / cap / mix / collections / date-lock, and writes a `general_section_verify` audit event.

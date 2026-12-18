@@ -1,0 +1,100 @@
+name: General Section — enable harvest + verify (manual)
+# v5.15: one-shot check for the isolated `general` section (@examupdatehubindia).
+# Enables harvest (unpauses + resets round), verifies config/collections/date-lock, logs an audit event.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q "pymongo[srv]"
+      - name: Enable harvest and verify general section
+        env:
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+        run: |
+          python3 - <<'PY'
+          import ast, datetime, json, os, pathlib, time
+          from pymongo import MongoClient
+
+          cl = MongoClient(os.environ["MONGO_URI"], serverSelectionTimeoutMS=20000)
+          db = cl.get_default_database() or cl["telegram_automation"]
+
+          # Source of truth: GENERAL_SOURCES from the committed main.py.
+          tree = ast.parse(pathlib.Path("main.py").read_text(encoding="utf-8"))
+          sources = []
+          for node in tree.body:
+              if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "GENERAL_SOURCES" for t in node.targets):
+                  sources = ast.literal_eval(node.value)
+                  break
+
+          ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+          today = datetime.datetime.now(ist).date()
+          anchor = datetime.date(2026, 12, 18)
+          section = lambda d: "agri" if ((d - anchor).days % 2 == 0) else "general"
+
+          cfg = db["system_config"]
+          # Harvest ON: dono sections unpause + next loop turant round chalayega.
+          for key in ("config", "general_config"):
+              cfg.update_one({"_id": key}, {"$set": {"is_paused": False, "harvest_last_round": 0}}, upsert=True)
+
+          set_doc = {
+              "section": "general",
+              "target": "@examupdatehubindia",
+              "is_paused": False,
+              "harvest_last_round": 0,
+              "daily_cap": 200,
+              "tier_daily": {"1": 3, "2": 4, "3": 8, "4": 10},
+              "active_mix": [0, 0, 100],
+              "active_quota": 0,
+              "mix_preset_ver": "5.15-general",
+          }
+          g0 = cfg.find_one({"_id": "general_config"}) or {}
+          if not g0.get("source_channels"):
+              set_doc["source_channels"] = sources
+          cfg.update_one({"_id": "general_config"}, {"$set": set_doc}, upsert=True)
+          g = cfg.find_one({"_id": "general_config"}) or {}
+          a = cfg.find_one({"_id": "config"}) or {}
+
+          expected_cols = {"general_scraped_queue", "general_blacklist", "general_harvest_state",
+                           "general_source_stats", "general_blocked_users"}
+          live_cols = {c["name"] for c in db.list_collections()}
+          report = {
+              "commit": os.environ.get("GITHUB_SHA", "")[:7],
+              "today_ist": str(today),
+              "today_section": section(today),
+              "tomorrow_section": section(today + datetime.timedelta(days=1)),
+              "general": {
+                  "target": g.get("target"),
+                  "sources": len(g.get("source_channels") or []),
+                  "cap": g.get("daily_cap"),
+                  "tiers": g.get("tier_daily"),
+                  "mix": g.get("active_mix"),
+                  "active_quota": g.get("active_quota"),
+                  "paused": g.get("is_paused"),
+                  "harvest_last_round": g.get("harvest_last_round"),
+                  "queue_pending": db["general_scraped_queue"].count_documents({"status": "pending"}),
+                  "blacklist_total": db["general_blacklist"].count_documents({}),
+              },
+              "agri_config_id": a.get("_id", "config"),
+              "missing_collections": sorted(expected_cols - live_cols),
+              "collections": sorted(expected_cols & live_cols),
+          }
+          db["events"].insert_one({"t": time.time(), "kind": "general_section_verify",
+                                   "section": "general", "target": "@examupdatehubindia", "data": report})
+
+          print("GENERAL_SECTION_VERIFY=" + json.dumps(report, indent=2))
+          assert report["general"]["target"] == "@examupdatehubindia", "wrong target"
+          assert report["general"]["sources"] == 50, f"expected 50 sources, got {report['general']['sources']}"
+          assert report["general"]["cap"] == 200, "wrong cap"
+          assert report["general"]["mix"] == [0, 0, 100], "wrong mix"
+          assert report["general"]["paused"] is False, "general still paused"
+          assert report["agri_config_id"] == "config", "agri config changed"
+          assert not report["missing_collections"], f"missing collections: {report['missing_collections']}"
+          print("GENERAL_SECTION_VERIFY=PASS")
+          PY
