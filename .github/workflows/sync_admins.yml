@@ -1,0 +1,140 @@
+name: Sync agri admins → general (invite rights, anonymous)
+# Manual one-off: take every human admin of the agri group (@agriquizworld by default),
+# give them add-member rights on @examupdatehubindia and turn "remain anonymous" ON.
+# Uses WATCHER_SESSION first, falls back to TELEGRAM_BOT_TOKEN if the watcher lacks
+# add-admin rights in the general group. The promoting account is never demoted/changed.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'true = only list admins, no promotion'
+        required: false
+        default: 'false'
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q "telethon" "pymongo[srv]"
+      - name: Promote admins in general group
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          WATCHER_SESSION: ${{ secrets.WATCHER_SESSION }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          AGRI_GROUP: ${{ secrets.TARGET_GROUP || 'agriquizworld' }}
+          GENERAL_GROUP: '@examupdatehubindia'
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        run: |
+          python3 - <<'PY'
+          import asyncio, json, os, time
+          from telethon import TelegramClient
+          from telethon.sessions import StringSession
+          from telethon.tl.types import ChannelParticipantsAdmins, ChatAdminRights
+          from telethon.tl.functions.channels import EditAdminRequest
+          from pymongo import MongoClient
+
+          API_ID = int(os.environ.get("API_ID") or 0)
+          API_HASH = os.environ.get("API_HASH", "")
+          AGRI = os.environ.get("AGRI_GROUP") or "agriquizworld"
+          GENERAL = os.environ.get("GENERAL_GROUP") or "@examupdatehubindia"
+          DRY = (os.environ.get("DRY_RUN") or "").strip().lower() in ("1", "true", "yes")
+          RIGHTS = ChatAdminRights(
+              add_admins=False, change_info=False, invite_users=True, ban_users=False,
+              delete_messages=False, pin_messages=False, edit_messages=False,
+              manage_call=False, other=False, anonymous=True,
+          )
+
+          def label_user(u):
+              return "@" + u.username if getattr(u, "username", None) else str(u.id)
+
+          async def build_clients():
+              out = []
+              ws = os.environ.get("WATCHER_SESSION", "").strip()
+              if ws and API_ID and API_HASH:
+                  c = TelegramClient(StringSession(ws), API_ID, API_HASH, connection_retries=2, auto_reconnect=False)
+                  await c.connect()
+                  out.append(("watcher", c, await c.get_me()))
+              bot = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+              if bot and API_ID and API_HASH:
+                  b = TelegramClient(StringSession(), API_ID, API_HASH, connection_retries=2, auto_reconnect=False)
+                  await b.start(bot_token=bot)
+                  out.append(("bot", b, await b.get_me()))
+              return out
+
+          async def main():
+              clients = await build_clients()
+              if not clients:
+                  raise RuntimeError("no Telegram client available (WATCHER_SESSION / TELEGRAM_BOT_TOKEN missing)")
+              candidates, errors = [], []
+              for name, client, me in clients:
+                  try:
+                      agri_entity = await client.get_entity(AGRI)
+                      general_entity = await client.get_entity(GENERAL)
+                      admins = await client.get_participants(agri_entity, filter=ChannelParticipantsAdmins)
+                      candidates.append((name, client, me, general_entity, admins))
+                  except Exception as e:
+                      errors.append(f"{name}: {type(e).__name__}: {str(e)[:200]}")
+              if not candidates:
+                  raise RuntimeError("no client could read agri admins: " + " | ".join(errors))
+
+              all_results = []
+              used = None
+              hard_errors = ("ChatAdminRequiredError", "RightForbiddenError", "AuthKeyError", "SessionPasswordNeededError")
+              for name, client, me, general_entity, admins in candidates:
+                  results = []
+                  unusable = False
+                  for u in admins:
+                      if getattr(u, "bot", False) or getattr(u, "is_self", False) or u.id == me.id:
+                          results.append({"user": label_user(u), "skipped": "self/bot"})
+                          continue
+                      item = {"user": label_user(u), "id": u.id}
+                      try:
+                          if not DRY:
+                              await client(EditAdminRequest(general_entity, u, RIGHTS, rank="Admin"))
+                          item["ok"] = True
+                      except Exception as e:
+                          ename = type(e).__name__
+                          item["error"] = f"{ename}: {str(e)[:180]}"
+                          if ename in hard_errors:
+                              unusable = True
+                      results.append(item)
+                  all_results = results
+                  used = name
+                  if not unusable:
+                      break
+                  errors.append(f"{name}: lost add-admin rights, trying next client")
+
+              report = {
+                  "dry_run": DRY, "client_used": used, "agri_group": AGRI, "general_group": GENERAL,
+                  "admins_found": len(candidates[0][4]) if candidates else 0,
+                  "rights": {"invite_users": True, "anonymous": True, "others": False},
+                  "promoted": sum(1 for r in all_results if r.get("ok")),
+                  "failed": sum(1 for r in all_results if r.get("error")),
+                  "results": all_results, "errors": errors,
+              }
+              for _, c, _, _, _ in candidates:
+                  try:
+                      await c.disconnect()
+                  except Exception:
+                      pass
+              return report
+
+          report = asyncio.run(main())
+          cl = MongoClient(os.environ["MONGO_URI"], serverSelectionTimeoutMS=20000)
+          db = cl.get_default_database()
+          if db is None:
+              db = cl["telegram_automation"]
+          db["events"].insert_one({"t": time.time(), "kind": "admin_sync_general", "section": "general", "data": report})
+          print("ADMIN_SYNC=" + json.dumps(report, indent=2, default=str))
+          assert report["admins_found"] > 0, "no agri admins found"
+          if not report["dry_run"]:
+              assert report["failed"] == 0, f"{report['failed']} promotion(s) failed"
+          print("ADMIN_SYNC=PASS")
+          PY
