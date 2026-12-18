@@ -52,21 +52,25 @@ jobs:
               if isinstance(owners, list) and owners:
                   owner = (owners[0].get("owner") or {}).get("id", "")
               print(f"-- owners -> {st} owner={owner} --")
-              if owner and did:
+              if owner:
                   def iso(s, delta):
                       return (dt.datetime.fromisoformat(s.replace("Z", "+00:00")) + delta).isoformat().replace("+00:00", "Z")
-                  start = iso(rows[0]["createdAt"], dt.timedelta(minutes=-2))
-                  end = iso(rows[0].get("finishedAt") or rows[0]["createdAt"], dt.timedelta(minutes=2))
-                  for typ in ("build", "app"):
-                      q = urllib.parse.urlencode({"ownerId": owner, "resource": sid,
-                                                  "type": typ, "startTime": start,
-                                                  "endTime": end, "limit": 100,
-                                                  "direction": "forward"})
-                      st, body = api(key, "/logs?" + q)
-                      print(f"-- logs type={typ} -> {st} --")
-                      if isinstance(body, dict):
-                          for item in body.get("logs", []):
-                              print(item.get("timestamp", ""), item.get("message", ""))
-                      else:
-                          print(str(body)[:3000])
+                  for d in rows[:3]:
+                      if d.get("status") not in ("update_failed", "build_failed", "pre_deploy_failed"):
+                          continue
+                      print(f"### failed deploy {d.get('id')} ({d.get('commit', {}).get('id', '')[:7]}) ###")
+                      start = iso(d["createdAt"], dt.timedelta(minutes=-2))
+                      end = iso(d.get("finishedAt") or d["createdAt"], dt.timedelta(minutes=2))
+                      for typ in ("build", "app"):
+                          q = urllib.parse.urlencode({"ownerId": owner, "resource": sid,
+                                                      "type": typ, "startTime": start,
+                                                      "endTime": end, "limit": 100,
+                                                      "direction": "forward"})
+                          st, body = api(key, "/logs?" + q)
+                          print(f"-- logs type={typ} -> {st} --")
+                          if isinstance(body, dict):
+                              for item in body.get("logs", []):
+                                  print(item.get("timestamp", ""), item.get("message", ""))
+                          else:
+                              print(str(body)[:3000])
           PY
