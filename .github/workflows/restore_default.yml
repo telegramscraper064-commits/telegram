@@ -62,7 +62,9 @@ jobs:
                                "deleted": deleted, "still_present": [k for k in deleted if k in live_env], "deploy": deploy})
 
           cl = MongoClient(os.environ["MONGO_URI"], serverSelectionTimeoutMS=20000)
-          db = cl.get_default_database() or cl["telegram_automation"]
+          db = cl.get_default_database()
+          if db is None:
+              db = cl["telegram_automation"]
           cfg = db["system_config"]
           cfg.update_one({"_id": "config"}, {"$set": {"is_paused": False, "harvest_last_round": 0}}, upsert=True)
           ov = cfg.find_one_and_delete({"_id": "section_override"}) or {}

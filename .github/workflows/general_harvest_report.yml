@@ -33,7 +33,9 @@ jobs:
           from pymongo import MongoClient
 
           cl = MongoClient(os.environ["MONGO_URI"], serverSelectionTimeoutMS=20000)
-          db = cl.get_default_database() or cl["telegram_automation"]
+          db = cl.get_default_database()
+          if db is None:
+              db = cl["telegram_automation"]
           cfg = db["system_config"]
           ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
           now = datetime.datetime.now(ist)
