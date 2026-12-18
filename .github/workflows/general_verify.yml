@@ -23,7 +23,9 @@ jobs:
           from pymongo import MongoClient
 
           cl = MongoClient(os.environ["MONGO_URI"], serverSelectionTimeoutMS=20000)
-          db = cl.get_default_database() or cl["telegram_automation"]
+          db = cl.get_default_database()
+          if db is None:
+              db = cl["telegram_automation"]
 
           # Source of truth: GENERAL_SOURCES from the committed main.py.
           tree = ast.parse(pathlib.Path("main.py").read_text(encoding="utf-8"))
