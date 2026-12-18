@@ -30,7 +30,7 @@ import traceback
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-AGENTS_VERSION = "1.5.4"
+AGENTS_VERSION = "1.5.5"
 IST = timezone(timedelta(hours=5, minutes=30))
 NOW = time.time()
 
@@ -373,9 +373,10 @@ class Analyst:
 
         # --- deploys ---
         for d in o["deploys"]:
-            if d.get("deploy_status") in ("build_failed", "update_failed", "canceled") and not d.get("suspended"):
+            is_susp = str(d.get("suspended") or "").lower() == "suspended"
+            if d.get("deploy_status") in ("build_failed", "update_failed", "canceled") and not is_susp:
                 add(f"deploy_{d['sid']}", "CRIT", f"Render deploy FAILED on {d['sid']}", f"status={d['deploy_status']} commit={d.get('commit')}", "check build logs; redeploy previous", auto="redeploy")
-            if GH_SHA and d.get("commit") and not d.get("suspended") and d["commit"] != GH_SHA and d.get("deploy_status") == "live":
+            if GH_SHA and d.get("commit") and not is_susp and d["commit"] != GH_SHA and d.get("deploy_status") == "live":
                 add("stale_deploy", "WARN", f"Render pe purana commit live ({d['commit']}) vs repo {GH_SHA}", "", "trigger deploy", auto="redeploy")
 
         log.info(f"[{self.name}] problems={[(p['sev'], p['key']) for p in P]}")
