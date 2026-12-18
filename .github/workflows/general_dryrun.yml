@@ -1,0 +1,79 @@
+name: General Section — simulated add-day dry run (manual)
+# v5.15: prove the 19 Dec 2026 add-day routes to the isolated `general` section
+# without touching live Telegram accounts or the production DB.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dryrun:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q -r requirements.txt
+      - name: Verify date lock + general runtime routing
+        env:
+          API_ID: "0"
+          API_HASH: "dryrun"
+          MONGO_URI: "mongodb://localhost:27017"
+          TARGET_GROUP: "@examupdatehubindia"
+          BOT_TOKEN: "dryrun"
+          ADMIN_USERNAME: "dryrun"
+        run: |
+          python3 - <<'PY'
+          import datetime as dt, json
+          import main
+
+          day = lambda y, m, d: dt.datetime(y, m, d, 12, 0, tzinfo=main.Config.IST)
+          assert main.current_add_section(day(2026, 12, 18)) == "agri"
+          assert main.current_add_section(day(2026, 12, 19)) == "general"
+          assert main.current_add_section(day(2026, 12, 20)) == "agri"
+
+          s = main.SECTIONS["general"]
+          assert s["target"] == "@examupdatehubindia"
+          assert s["config_id"] == "general_config"
+          assert s["queue"] == "general_scraped_queue"
+          assert s["blacklist"] == "general_blacklist"
+          assert s["harvest_state"] == "general_harvest_state"
+          assert s["source_stats"] == "general_source_stats"
+          assert s["blocked"] == "general_blocked_users"
+          assert s["daily_cap"] == 200
+          assert {int(k): int(v) for k, v in s["tier_daily"].items()} == {1: 3, 2: 4, 3: 8, 4: 10}
+          assert tuple(s["mix"]) == (0, 0, 100)
+          assert s["active_quota"] == 0
+          assert len(main.GENERAL_SOURCES) == 50
+
+          # Simulate the 19 Dec injector/harvester runtime switch.
+          main.set_active_section("general")
+          main.apply_section_runtime("general")
+          assert main.active_key() == "general"
+          assert main.active_section()["target"] == "@examupdatehubindia"
+          assert main.Config.GLOBAL_MAX_ADDS_PER_DAY == 200
+          assert main.Config.TIER_DAILY == {1: 3, 2: 4, 3: 8, 4: 10}
+          assert main.Config.ACTIVE_MIX == (0, 0, 100)
+          assert main.Config.ACTIVE_DAILY_QUOTA == 0
+
+          # Restore agri: None overrides must keep the locked legacy behaviour.
+          main.set_active_section("agri")
+          main.apply_section_runtime("agri")
+          assert main.active_key() == "agri"
+          assert main.active_section()["config_id"] == "config"
+
+          print("GENERAL_DRYRUN=PASS " + json.dumps({
+              "18_dec": "agri",
+              "19_dec": "general",
+              "20_dec": "agri",
+              "general_target": "@examupdatehubindia",
+              "general_collections": [s["queue"], s["blacklist"], s["harvest_state"], s["source_stats"], s["blocked"]],
+              "cap": 200,
+              "tiers": {1: 3, 2: 4, 3: 8, 4: 10},
+              "mix": [0, 0, 100],
+              "sources": len(main.GENERAL_SOURCES),
+          }))
+          PY
