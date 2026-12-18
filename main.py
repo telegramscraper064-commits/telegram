@@ -40,6 +40,7 @@ ENV: API_ID API_HASH MONGO_URI TARGET_GROUP BOT_TOKEN ADMIN_USERNAME
      INSTANCE_ROLE=both|harvester|injector  INSTANCE_ID  ENABLE_ADMIN_BOT
      STARTUP_DELAY=30  TEST_MODE=false  ACTIVE_HOURS_IST=8-23  GLOBAL_MAX_ADDS_PER_DAY=20
      HARVEST_INTERVAL_SECONDS QUEUE_TARGET_PENDING HARVEST_MAX_NEW_PER_RUN  SELF_PING_URL
+     FORCE_ADD_SECTION=agri|general  FORCE_SECTION_UNTIL=<epoch seconds>   # temporary manual shift over the date lock
 """
 from __future__ import annotations
 
@@ -152,7 +153,23 @@ ACTIVE_SECTION = {"key": "agri"}   # backward-compatible mirror for quick reads
 
 
 def current_add_section(now: datetime | None = None) -> str:
-    """IST calendar-date lock: 18 Dec 2026 = agri, 19 Dec = general, alternate."""
+    """IST calendar-date lock: 18 Dec 2026 = agri, 19 Dec = general, alternate.
+
+    Temporary manual shift (user-requested): FORCE_ADD_SECTION=general (+ optional
+    FORCE_SECTION_UNTIL=<epoch seconds>) overrides the lock until it expires.
+    Remove both env vars (or let `until` pass) to restore the default date lock.
+    """
+    force = (os.getenv("FORCE_ADD_SECTION") or "").strip().lower()
+    if force in SECTIONS:
+        until = (os.getenv("FORCE_SECTION_UNTIL") or "").strip()
+        if until:
+            try:
+                if (now or datetime.now(Config.IST)).timestamp() > float(until):
+                    force = ""
+            except (TypeError, ValueError):
+                pass  # malformed until → ignore expiry, keep the explicit force until env is cleared
+        if force:
+            return force
     d = (now or datetime.now(Config.IST)).date()
     return "agri" if ((d - SECTION_ANCHOR).days % 2 == 0) else "general"
 

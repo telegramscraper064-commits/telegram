@@ -1,0 +1,124 @@
+name: Restore default date lock (clear force)
+# Run after the temporary general shift is reviewed. Deletes FORCE_ADD_SECTION /
+# FORCE_SECTION_UNTIL from Render, redeploys, unpauses agri and removes section_override.
+# Default lock (18 Dec 2026 = agri, 19 Dec = general, alternate) then applies again.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  restore:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q "pymongo[srv]"
+      - name: Clear override + restore agri
+        env:
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          RENDER_API_KEY_1: ${{ secrets.RENDER_API_KEY_1 }}
+          SERVICE_ID_1: ${{ secrets.SERVICE_ID_1 }}
+          RENDER_API_KEY_2: ${{ secrets.RENDER_API_KEY_2 }}
+          SERVICE_ID_2: ${{ secrets.SERVICE_ID_2 }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, time, urllib.request, urllib.error
+          from pymongo import MongoClient
+
+          def api(key, path, method="GET", data=None):
+              req = urllib.request.Request("https://api.render.com/v1" + path, method=method,
+                    data=json.dumps(data).encode() if data is not None else None,
+                    headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json", "Accept": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      raw = r.read()
+                      return r.status, (json.loads(raw) if raw else None)
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode()[:300]
+
+          services = []
+          for key, sid in ((os.environ.get("RENDER_API_KEY_1", ""), os.environ.get("SERVICE_ID_1", "")),
+                           (os.environ.get("RENDER_API_KEY_2", ""), os.environ.get("SERVICE_ID_2", ""))):
+              if not key or not sid:
+                  continue
+              st, svc = api(key, f"/services/{sid}")
+              if st != 200 or not isinstance(svc, dict):
+                  services.append({"service_id": sid, "get_status": st, "error": str(svc)[:200]})
+                  continue
+              suspended = svc.get("suspended") == "suspended"
+              deleted = {}
+              for env_key in ("FORCE_ADD_SECTION", "FORCE_SECTION_UNTIL"):
+                  ds, _ = api(key, f"/services/{sid}/env-vars/{env_key}", "DELETE")
+                  deleted[env_key] = ds
+              vst, envs = api(key, f"/services/{sid}/env-vars?limit=100")
+              live_env = {e["envVar"]["key"]: e["envVar"].get("value") for e in envs} if vst == 200 and isinstance(envs, list) else {}
+              deploy = None
+              if not suspended:
+                  dst, dep = api(key, f"/services/{sid}/deploys", "POST", {"clearCache": "do_not_clear"})
+                  deploy = {"status": dst, "id": (dep or {}).get("id") if isinstance(dep, dict) else None}
+              services.append({"name": svc.get("name", sid), "service_id": sid, "suspended": suspended,
+                               "deleted": deleted, "still_present": [k for k in deleted if k in live_env], "deploy": deploy})
+
+          cl = MongoClient(os.environ["MONGO_URI"], serverSelectionTimeoutMS=20000)
+          db = cl.get_default_database() or cl["telegram_automation"]
+          cfg = db["system_config"]
+          cfg.update_one({"_id": "config"}, {"$set": {"is_paused": False, "harvest_last_round": 0}}, upsert=True)
+          ov = cfg.find_one_and_delete({"_id": "section_override"}) or {}
+          ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+          report = {
+              "now_ist": str(datetime.datetime.now(ist)),
+              "default_lock": "18 Dec 2026 = agri, 19 Dec = general, alternate",
+              "removed_override": ov.get("section"), "agri_paused": (cfg.find_one({"_id": "config"}) or {}).get("is_paused"),
+              "services": services,
+          }
+          db["events"].insert_one({"t": time.time(), "kind": "restore_default", "section": "agri", "data": report})
+          print("RESTORE_DEFAULT=" + json.dumps(report, indent=2, default=str))
+          assert report["agri_paused"] is False, "agri still paused"
+          assert all(not s.get("still_present") for s in services if "still_present" in s), "env vars still present"
+          print("RESTORE_DEFAULT=PASS")
+          PY
+
+      - name: Wait for live deploy
+        env:
+          RENDER_API_KEY_1: ${{ secrets.RENDER_API_KEY_1 }}
+          SERVICE_ID_1: ${{ secrets.SERVICE_ID_1 }}
+          RENDER_API_KEY_2: ${{ secrets.RENDER_API_KEY_2 }}
+          SERVICE_ID_2: ${{ secrets.SERVICE_ID_2 }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import json, os, time, urllib.request, urllib.error
+          def api(key, path):
+              req = urllib.request.Request("https://api.render.com/v1" + path,
+                    headers={"Authorization": f"Bearer {key}", "Accept": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r: return r.status, json.loads(r.read() or b"null")
+              except urllib.error.HTTPError as e: return e.code, e.read().decode()[:200]
+          targets = [(os.environ.get("RENDER_API_KEY_1", ""), os.environ.get("SERVICE_ID_1", "")),
+                     (os.environ.get("RENDER_API_KEY_2", ""), os.environ.get("SERVICE_ID_2", ""))]
+          sha = os.environ.get("COMMIT", "")[:7]
+          deadline = time.time() + 7 * 60
+          last = {}
+          while time.time() < deadline:
+              done = True
+              for key, sid in targets:
+                  if not key or not sid: continue
+                  st, svc = api(key, f"/services/{sid}")
+                  if st == 200 and isinstance(svc, dict) and svc.get("suspended") == "suspended":
+                      last[sid] = {"suspended": True, "status": "skipped"}
+                      continue
+                  st, deps = api(key, f"/services/{sid}/deploys?limit=1")
+                  dep = (deps[0].get("deploy", deps[0]) if isinstance(deps, list) and deps else {}) or {}
+                  status = dep.get("status", f"http_{st}")
+                  commit = (dep.get("commit") or {}).get("id", "")[:7]
+                  last[sid] = {"status": status, "commit": commit}
+                  if status != "live" or (commit and commit != sha): done = False
+              print("DEPLOY_CHECK=" + json.dumps(last))
+              if done: break
+              time.sleep(20)
+          print("DEPLOY_FINAL=" + json.dumps(last))
+          assert all(v.get("status") in ("live", "skipped") for v in last.values()), f"deploy not live: {last}"
+          print("RESTORE_DEFAULT_DEPLOY=PASS")
+          PY

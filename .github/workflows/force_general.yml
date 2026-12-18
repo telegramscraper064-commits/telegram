@@ -1,0 +1,176 @@
+name: Force general section now (temporary shift)
+# v5.15: user-requested manual shift. Sets FORCE_ADD_SECTION=general on the live Render
+# service, pauses agri (config.is_paused=true), resumes general, records the override in
+# system_config._id="section_override" so reports/restore can see it. Default date lock is
+# restored by clearing the env vars (restore_default.yml) or by FORCE_SECTION_UNTIL passing.
+on:
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: 'Override validity in hours (blank/0 = until 23:59:59 IST today)'
+        required: false
+        default: '0'
+
+permissions:
+  contents: read
+
+jobs:
+  shift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q "pymongo[srv]"
+      - name: Force general + redeploy + DB state
+        env:
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          RENDER_API_KEY_1: ${{ secrets.RENDER_API_KEY_1 }}
+          SERVICE_ID_1: ${{ secrets.SERVICE_ID_1 }}
+          RENDER_API_KEY_2: ${{ secrets.RENDER_API_KEY_2 }}
+          SERVICE_ID_2: ${{ secrets.SERVICE_ID_2 }}
+          FORCE_HOURS: ${{ github.event.inputs.hours || '0' }}
+        run: |
+          python3 - <<'PY'
+          import ast, datetime, json, os, pathlib, time, urllib.request, urllib.error
+          from pymongo import MongoClient
+
+          def api(key, path, method="GET", data=None):
+              req = urllib.request.Request("https://api.render.com/v1" + path, method=method,
+                    data=json.dumps(data).encode() if data is not None else None,
+                    headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json", "Accept": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      raw = r.read()
+                      return r.status, (json.loads(raw) if raw else None)
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode()[:400]
+
+          ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+          now = datetime.datetime.now(ist)
+          try:
+              hours = float(os.environ.get("FORCE_HOURS") or 0)
+          except ValueError:
+              hours = 0
+          if hours > 0:
+              until = time.time() + hours * 3600
+          else:
+              until = (now + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).timestamp() - 1
+          until_s = str(int(until))
+
+          # Source of truth for 50 sources, same as general_verify.yml.
+          tree = ast.parse(pathlib.Path("main.py").read_text(encoding="utf-8"))
+          sources = []
+          for node in tree.body:
+              if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "GENERAL_SOURCES" for t in node.targets):
+                  sources = ast.literal_eval(node.value)
+                  break
+
+          cl = MongoClient(os.environ["MONGO_URI"], serverSelectionTimeoutMS=20000)
+          db = cl.get_default_database() or cl["telegram_automation"]
+          cfg = db["system_config"]
+
+          cfg.update_one({"_id": "config"}, {"$set": {"is_paused": True}}, upsert=True)
+          gset = {
+              "section": "general", "target": "@examupdatehubindia",
+              "is_paused": False, "harvest_last_round": 0,
+              "daily_cap": 200, "tier_daily": {"1": 3, "2": 4, "3": 8, "4": 10},
+              "active_mix": [0, 0, 100], "active_quota": 0,
+              "mix_preset_ver": "5.15-general-force",
+          }
+          g0 = cfg.find_one({"_id": "general_config"}) or {}
+          if not g0.get("source_channels"):
+              gset["source_channels"] = sources
+          cfg.update_one({"_id": "general_config"}, {"$set": gset}, upsert=True)
+          cfg.update_one({"_id": "section_override"}, {"$set": {
+              "section": "general", "until": until, "set_at": time.time(),
+              "github_sha": os.environ.get("GITHUB_SHA", "")[:7],
+              "note": "manual shift: stop agri, harvest general now (temporary)",
+          }}, upsert=True)
+
+          services = []
+          for key, sid in ((os.environ.get("RENDER_API_KEY_1", ""), os.environ.get("SERVICE_ID_1", "")),
+                           (os.environ.get("RENDER_API_KEY_2", ""), os.environ.get("SERVICE_ID_2", ""))):
+              if not key or not sid:
+                  continue
+              st, svc = api(key, f"/services/{sid}")
+              if st != 200 or not isinstance(svc, dict):
+                  services.append({"service_id": sid, "get_status": st, "error": str(svc)[:200]})
+                  continue
+              suspended = svc.get("suspended") == "suspended"
+              name = svc.get("name", sid)
+              puts = {}
+              for env_key, env_val in (("FORCE_ADD_SECTION", "general"), ("FORCE_SECTION_UNTIL", until_s)):
+                  ps, _ = api(key, f"/services/{sid}/env-vars/{env_key}", "PUT", {"value": env_val})
+                  puts[env_key] = ps
+              vst, envs = api(key, f"/services/{sid}/env-vars?limit=100")
+              live_env = {e["envVar"]["key"]: e["envVar"].get("value") for e in envs} if vst == 200 and isinstance(envs, list) else {}
+              deploy = None
+              if not suspended:
+                  dst, dep = api(key, f"/services/{sid}/deploys", "POST", {"clearCache": "do_not_clear"})
+                  deploy = {"status": dst, "id": (dep or {}).get("id") if isinstance(dep, dict) else None}
+              services.append({"name": name, "service_id": sid, "suspended": suspended,
+                               "put": puts, "env_verified": {k: live_env.get(k) for k in puts}, "deploy": deploy})
+
+          report = {
+              "commit": os.environ.get("GITHUB_SHA", "")[:7],
+              "now_ist": str(now), "forced_section": "general", "until_epoch": int(until),
+              "until_ist": str(datetime.datetime.fromtimestamp(until, ist)),
+              "agri_paused": (cfg.find_one({"_id": "config"}) or {}).get("is_paused"),
+              "general": {k: (cfg.find_one({"_id": "general_config"}) or {}).get(k)
+                          for k in ("target", "is_paused", "harvest_last_round", "daily_cap", "tier_daily", "active_mix")},
+              "general_sources": len((cfg.find_one({"_id": "general_config"}) or {}).get("source_channels") or []),
+              "services": services,
+          }
+          db["events"].insert_one({"t": time.time(), "kind": "force_general", "section": "general", "data": report})
+          print("FORCE_GENERAL=" + json.dumps(report, indent=2))
+          assert report["agri_paused"] is True, "agri not paused"
+          assert report["general"]["is_paused"] is False, "general still paused"
+          assert report["general"]["target"] == "@examupdatehubindia", "wrong target"
+          assert report["general_sources"] == 50, f"expected 50 sources, got {report['general_sources']}"
+          assert any(s.get("put", {}).get("FORCE_ADD_SECTION") == 200 for s in services), "env PUT failed on all services"
+          print("FORCE_GENERAL=PASS")
+          PY
+
+      - name: Wait for live deploy
+        env:
+          RENDER_API_KEY_1: ${{ secrets.RENDER_API_KEY_1 }}
+          SERVICE_ID_1: ${{ secrets.SERVICE_ID_1 }}
+          RENDER_API_KEY_2: ${{ secrets.RENDER_API_KEY_2 }}
+          SERVICE_ID_2: ${{ secrets.SERVICE_ID_2 }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import json, os, time, urllib.request, urllib.error
+          def api(key, path):
+              req = urllib.request.Request("https://api.render.com/v1" + path,
+                    headers={"Authorization": f"Bearer {key}", "Accept": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r: return r.status, json.loads(r.read() or b"null")
+              except urllib.error.HTTPError as e: return e.code, e.read().decode()[:200]
+          targets = [(os.environ.get("RENDER_API_KEY_1", ""), os.environ.get("SERVICE_ID_1", "")),
+                     (os.environ.get("RENDER_API_KEY_2", ""), os.environ.get("SERVICE_ID_2", ""))]
+          sha = os.environ.get("COMMIT", "")[:7]
+          deadline = time.time() + 7 * 60
+          last = {}
+          while time.time() < deadline:
+              done = True
+              for key, sid in targets:
+                  if not key or not sid: continue
+                  st, svc = api(key, f"/services/{sid}")
+                  if st == 200 and isinstance(svc, dict) and svc.get("suspended") == "suspended":
+                      last[sid] = {"suspended": True, "status": "skipped"}
+                      continue
+                  st, deps = api(key, f"/services/{sid}/deploys?limit=1")
+                  dep = (deps[0].get("deploy", deps[0]) if isinstance(deps, list) and deps else {}) or {}
+                  status = dep.get("status", f"http_{st}")
+                  commit = (dep.get("commit") or {}).get("id", "")[:7]
+                  last[sid] = {"status": status, "commit": commit}
+                  if status != "live" or (commit and commit != sha):
+                      done = False
+              print("DEPLOY_CHECK=" + json.dumps(last))
+              if done: break
+              time.sleep(20)
+          print("DEPLOY_FINAL=" + json.dumps(last))
+          assert all(v.get("status") in ("live", "skipped") for v in last.values()), f"deploy not live: {last}"
+          print("FORCE_GENERAL_DEPLOY=PASS")
+          PY

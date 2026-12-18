@@ -1,0 +1,113 @@
+name: General harvest report (after wait)
+# v5.15: one-shot DB report for the temporary general shift. Waits (default 15 min),
+# then prints queue/harvest-state/source-stats/events counts and the current override state.
+on:
+  workflow_dispatch:
+    inputs:
+      wait_minutes:
+        description: 'Wait before reporting (minutes). 0 = report immediately'
+        required: false
+        default: '15'
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q "pymongo[srv]"
+      - name: Wait
+        env:
+          WAIT_MINUTES: ${{ github.event.inputs.wait_minutes || '15' }}
+        run: |
+          python3 -c "import os,time; m=float(os.environ.get('WAIT_MINUTES') or 0); print('WAIT_MINUTES='+str(m)); time.sleep(max(0,m*60))"
+      - name: Report general harvest
+        env:
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, time
+          from pymongo import MongoClient
+
+          cl = MongoClient(os.environ["MONGO_URI"], serverSelectionTimeoutMS=20000)
+          db = cl.get_default_database() or cl["telegram_automation"]
+          cfg = db["system_config"]
+          ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+          now = datetime.datetime.now(ist)
+          day0 = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+          start = time.time()
+
+          ov = cfg.find_one({"_id": "section_override"}) or {}
+          a = cfg.find_one({"_id": "config"}) or {}
+          g = cfg.find_one({"_id": "general_config"}) or {}
+          until = float(ov.get("until") or 0)
+
+          q = db["general_scraped_queue"]
+          by_status = {
+              (r["_id"] or "none"): r["n"]
+              for r in q.aggregate([
+                  {"$group": {"_id": "$status", "n": {"$sum": 1}}}
+              ])
+          }
+          usable = q.count_documents({"status": "pending", "username": {"$nin": [None, ""]}})
+
+          hs = db["general_harvest_state"]
+          hs_docs = hs.count_documents({})
+          hs_total = sum(int(d.get("total_users") or 0) for d in hs.find({}, {"total_users": 1}))
+          hs_today = hs.count_documents({"last_run": {"$gt": day0}})
+          hs_top = [{"channel": d.get("channel"), "total_users": d.get("total_users", 0),
+                     "last_run": d.get("last_run"), "fail_count": d.get("fail_count", 0)}
+                    for d in hs.find({}, {"channel": 1, "total_users": 1, "last_run": 1, "fail_count": 1})
+                       .sort("total_users", -1).limit(10)]
+
+          ss = db["general_source_stats"]
+          ss_docs = ss.count_documents({})
+          ss_added = sum(int(d.get("added") or 0) for d in ss.find({}, {"added": 1}))
+          ss_tried = sum(int(d.get("tried") or 0) for d in ss.find({}, {"tried": 1}))
+          ss_top = [{"channel": d.get("channel"), "tried": d.get("tried", 0), "added": d.get("added", 0),
+                     "rate": d.get("rate"), "bad": bool(d.get("bad"))}
+                    for d in ss.find({}, {"channel": 1, "tried": 1, "added": 1, "rate": 1, "bad": 1})
+                       .sort("added", -1).limit(10)]
+
+          ev = db["events"]
+          general_adds_today = ev.count_documents({"kind": "add", "section": "general", "t": {"$gt": day0}})
+          agri_adds_today = ev.count_documents({"kind": "add", "section": "agri", "t": {"$gt": day0}})
+          general_events_today = ev.count_documents({"section": "general", "t": {"$gt": day0}})
+          recent = [{"t": d.get("t"), "kind": d.get("kind"), "acc": d.get("acc"), "note": d.get("note")}
+                    for d in ev.find({"section": "general"}, {"t": 1, "kind": 1, "acc": 1, "note": 1})
+                       .sort("t", -1).limit(15)]
+          general_blacklist_today = db["general_blacklist"].count_documents({"added_at": {"$gt": day0}})
+          agri_blacklist_today = db["master_blacklist"].count_documents({"added_at": {"$gt": day0}})
+
+          report = {
+              "now_ist": str(now), "waited_s": int(time.time() - start),
+              "override": {"section": ov.get("section"), "until": until,
+                           "until_ist": str(datetime.datetime.fromtimestamp(until, ist)) if until else None,
+                           "expired": bool(until and time.time() > until),
+                           "set_at": ov.get("set_at"), "github_sha": ov.get("github_sha")},
+              "agri": {"is_paused": a.get("is_paused"), "adds_today": agri_adds_today,
+                       "blacklist_today": agri_blacklist_today},
+              "general": {"target": g.get("target"), "is_paused": g.get("is_paused"),
+                          "harvest_last_round": g.get("harvest_last_round"), "cap": g.get("daily_cap"),
+                          "tiers": g.get("tier_daily"), "mix": g.get("active_mix"),
+                          "sources": len(g.get("source_channels") or [])},
+              "harvested": {
+                  "harvest_state_docs": hs_docs, "harvest_state_total_users": hs_total,
+                  "harvest_state_run_today": hs_today,
+                  "queue_total": sum(by_status.values()), "queue_by_status": by_status,
+                  "queue_pending_usable": usable,
+                  "source_stats_docs": ss_docs, "source_stats_tried": ss_tried, "source_stats_added": ss_added,
+              },
+              "today": {"general_add_events": general_adds_today, "general_blacklist_added": general_blacklist_today,
+                        "general_events_all": general_events_today, "agri_add_events": agri_adds_today,
+                        "agri_blacklist_added": agri_blacklist_today},
+              "top_harvest_state": hs_top, "top_source_stats": ss_top, "recent_general_events": recent,
+          }
+          print("GENERAL_HARVEST_REPORT=" + json.dumps(report, indent=2, default=str))
+          assert report["general"]["target"] == "@examupdatehubindia", "wrong target"
+          assert report["agri"]["is_paused"] is True, "agri not paused"
+          print("GENERAL_HARVEST_REPORT=PASS")
+          PY

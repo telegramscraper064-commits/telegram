@@ -62,3 +62,13 @@ Account-level commands (`revive`, `tier`, `role`, `dm`, `warmup`, `spamcheck`, `
 `agents.py` reports the active add-day, per-section adds/pending/breaker state, and verifies today's adds against the active target group's admin log.
 
 Manual GitHub workflow `General Section — enable harvest + verify` (`.github/workflows/general_verify.yml`) unpauses both sections, resets the harvest round, checks the 50 general sources / cap / mix / collections / date-lock, and writes a `general_section_verify` audit event.
+
+### Temporary manual section shift (override)
+
+Default date lock (18 Dec 2026 = agri, 19 Dec = general, then alternate) is unchanged. For an immediate one-off shift:
+
+1. `Force general section now` (`.github/workflows/force_general.yml`) sets `FORCE_ADD_SECTION=general` + `FORCE_SECTION_UNTIL` on Render, redeploys, pauses `config` (agri) and resumes `general_config`. It records `system_config._id="section_override"` and a `force_general` audit event.
+2. `General harvest report` (`.github/workflows/general_harvest_report.yml`) waits (default 15 min, configurable) and prints queue/harvest-state/source-stats/events counts plus the override state.
+3. `Restore default date lock` (`.github/workflows/restore_default.yml`) deletes the two Render env vars, redeploys, unpauses agri and removes `section_override`. The original calendar lock applies again.
+
+`FORCE_SECTION_UNTIL` is an epoch-second string; blank `hours` input in workflow 1 means "until 23:59:59 IST today". Removing the env vars (or letting `until` pass) restores the default lock automatically.
