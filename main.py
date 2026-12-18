@@ -1,8 +1,9 @@
 """
 Telegram Automation Engine — v5.15 "Two-Section"
 ================================================
-v5.15: `agri` (existing, locked) + `general` (@examupdatehubindia, isolated collections).
-Add-day IST calendar date se lock: 18 Dec 2026 = agri, 19 Dec = general, phir alternate.
+v5.16: `agri` (existing, locked) + `general` (@examupdatehubindia, isolated collections).
+Add-day schedule Telegram admin bot se set hota hai (`schedule` command): default 18-19 Dec 2026 = general,
+20 Dec = agri, 21 Dec = general, phir alternate. DB source: system_config._id="section_schedule".
 
 Har account ek CHHOTA STATE MACHINE hai jo SpamBot se apna asli haal padhta hai
 aur us hisaab se khud ko dheema/tez/idle karta hai. Koi "dead" label nahi —
@@ -53,7 +54,7 @@ import random
 import asyncio
 import logging
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, date
 from contextlib import asynccontextmanager
 
 import pytz
@@ -88,17 +89,20 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.15-two-section"
+VERSION = "5.16-schedule"
 
 
 # ==========================================================
 # TWO-SECTION SETUP (v5.15)
 #   agri       : @agriquizworld      -> existing collections/config, UNCHANGED behaviour/cap
 #   general    : @examupdatehubindia -> isolated general_* collections/config
-#   Add turns alternate by IST calendar date: 18 Dec 2026 = agri, 19 Dec = general, ...
+#   Add-day is bot-settable via system_config._id="section_schedule" (admin command `schedule`).
+#   Default: 18-19 Dec 2026 = general, 20 Dec = agri, 21 Dec = general, then alternate.
 #   Both harvesters can keep queues warm; add/inject only runs for the active calendar day.
 # ==========================================================
-SECTION_ANCHOR = datetime(2026, 12, 18).date()   # agri day (locked by user)
+SECTION_ANCHOR = date(2026, 12, 20)   # agri day; any earlier date defaults to general
+SECTION_SCHEDULE = {"anchor": SECTION_ANCHOR, "pre_anchor": "general", "overrides": {}}
+BOT_FORCE = {"section": "", "until": 0.0}   # admin `schedule force` overrides env/date until cleared/expired
 GENERAL_SOURCES = [
     "UnderStandUPSC", "UnderStandUPSC2026", "upsc_prelims_mcq_pyq_quiz", "Test_Series_For_UPSC",
     "upsc_IAS_PCS_MCQs", "Target_UPSC_PCS", "MemoUPSCDiscussion", "MemoUPSC", "upscsupersimplified",
@@ -152,26 +156,91 @@ ACTIVE_SECTION_VAR = contextvars.ContextVar("active_section", default="agri")
 ACTIVE_SECTION = {"key": "agri"}   # backward-compatible mirror for quick reads
 
 
-def current_add_section(now: datetime | None = None) -> str:
-    """IST calendar-date lock: 18 Dec 2026 = agri, 19 Dec = general, alternate.
+def _as_date(value) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    try:
+        return datetime.strptime(str(value)[:10], "%Y-%m-%d").date()
+    except Exception:
+        return SECTION_ANCHOR
 
-    Temporary manual shift (user-requested): FORCE_ADD_SECTION=general (+ optional
-    FORCE_SECTION_UNTIL=<epoch seconds>) overrides the lock until it expires.
-    Remove both env vars (or let `until` pass) to restore the default date lock.
+
+def scheduled_add_section(d: date) -> str:
+    """Bot-settable schedule: explicit date override → anchor/pairing → pre-anchor default."""
+    overrides = SECTION_SCHEDULE.get("overrides") or {}
+    for key in (d, d.isoformat()):
+        value = overrides.get(key)
+        if value in SECTIONS:
+            return value
+    anchor = _as_date(SECTION_SCHEDULE.get("anchor"))
+    if d < anchor:
+        pre = SECTION_SCHEDULE.get("pre_anchor") or "general"
+        return pre if pre in SECTIONS else "general"
+    return "agri" if ((d - anchor).days % 2 == 0) else "general"
+
+
+def current_add_section(now: datetime | None = None) -> str:
+    """Active add section. Priority: env force > Telegram-bot force > date schedule.
+
+    FORCE_ADD_SECTION / FORCE_SECTION_UNTIL are Render env overrides (temporary shift).
+    Admin bot `schedule force ...` writes BOT_FORCE + system_config._id="section_schedule".
+    Default schedule: 18-19 Dec 2026 general, 20 Dec agri, 21 Dec general, alternate.
     """
+    at = now or datetime.now(Config.IST)
+    ts = at.timestamp()
     force = (os.getenv("FORCE_ADD_SECTION") or "").strip().lower()
     if force in SECTIONS:
         until = (os.getenv("FORCE_SECTION_UNTIL") or "").strip()
         if until:
             try:
-                if (now or datetime.now(Config.IST)).timestamp() > float(until):
+                if ts > float(until):
                     force = ""
             except (TypeError, ValueError):
-                pass  # malformed until → ignore expiry, keep the explicit force until env is cleared
-        if force:
-            return force
-    d = (now or datetime.now(Config.IST)).date()
-    return "agri" if ((d - SECTION_ANCHOR).days % 2 == 0) else "general"
+                pass  # malformed until → ignore expiry, keep explicit force until env is cleared
+    if force not in SECTIONS:
+        bf = (BOT_FORCE.get("section") or "").strip().lower()
+        if bf in SECTIONS:
+            try:
+                until = float(BOT_FORCE.get("until") or 0)
+            except (TypeError, ValueError):
+                until = 0
+            force = bf if (not until or ts <= until) else ""
+    if force in SECTIONS:
+        return force
+    return scheduled_add_section(at.date())
+
+
+async def load_section_schedule():
+    """Load bot-settable schedule from Mongo at startup; invalid docs fall back to defaults."""
+    global SECTION_SCHEDULE
+    try:
+        doc = await db.system_config.find_one({"_id": "section_schedule"}) or {}
+    except Exception as e:
+        logger.warning(f"section_schedule load failed: {type(e).__name__}: {e}")
+        return
+    overrides = {}
+    for k, value in (doc.get("overrides") or {}).items():
+        try:
+            d = datetime.strptime(str(k)[:10], "%Y-%m-%d").date()
+        except Exception:
+            continue
+        if value in SECTIONS:
+            overrides[d] = value
+    SECTION_SCHEDULE = {
+        "anchor": _as_date(doc.get("anchor") or SECTION_ANCHOR),
+        "pre_anchor": (doc.get("pre_anchor") or "general").lower(),
+        "overrides": overrides,
+    }
+    BOT_FORCE["section"] = (doc.get("forced_section") or "").lower()
+    try:
+        BOT_FORCE["until"] = float(doc.get("forced_until") or 0)
+    except (TypeError, ValueError):
+        BOT_FORCE["until"] = 0
+    logger.info(f"📆 section schedule loaded: anchor={SECTION_SCHEDULE['anchor']} "
+                f"pre={SECTION_SCHEDULE['pre_anchor']} overrides={len(overrides)} "
+                f"bot_force={BOT_FORCE['section'] or 'off'}")
 
 
 def set_active_section(key: str):
@@ -2708,7 +2777,8 @@ async def build_status() -> str:
     apply_section_runtime(add_key)
     today = await global_adds_today()
     section_line = (f"📆 add-day *{SECTIONS[add_key]['label']}* → `{SECTIONS[add_key]['target'] or Config.TARGET_GROUP}` "
-                    f"(18 Dec 2026 = agri, alternate; config `{SECTIONS[add_key]['config_id']}`)")
+                    f"(schedule anchor {SECTION_SCHEDULE['anchor']}: agri then alternate; "
+                    f"config `{SECTIONS[add_key]['config_id']}`)")
     # Read only fields needed for the report; never include session strings or phone fields.
     projection = {"account_id": 1, "name": 1, "first_name": 1, "last_name": 1, "tg_username": 1,
                   "state": 1, "duplicate": 1, "duplicate_of": 1, "tier": 1, "locked_by": 1,
@@ -2779,6 +2849,91 @@ def _admin_section_context(parts: list[str]) -> str:
     return key
 
 
+def _schedule_text() -> str:
+    today = datetime.now(Config.IST).date()
+    ov = SECTION_SCHEDULE.get("overrides") or {}
+    force = BOT_FORCE.get("section") or "off"
+    force_line = f"bot force = `{force}`" + (f" till {ist(BOT_FORCE['until'])}" if BOT_FORCE.get("until") else "")
+    return "\n".join([
+        "📆 **Add schedule** (Telegram-bot settable)",
+        f"anchor `{SECTION_SCHEDULE['anchor']}` = agri, phir alternate",
+        f"pre-anchor (anchor se pehle) = `{SECTION_SCHEDULE['pre_anchor']}`",
+        force_line,
+        "overrides: " + (", ".join(f"{k}={v}" for k, v in sorted(ov.items())) or "none"),
+        "",
+        "`schedule` · `schedule anchor YYYY-MM-DD` · `schedule date YYYY-MM-DD agri|general` · "
+        "`schedule force agri|general|off [epoch]` · `schedule reset`",
+        "",
+        "next: " + " · ".join(f"{d} {scheduled_add_section(d)}"
+                             for d in (today, today + timedelta(days=1), today + timedelta(days=2), today + timedelta(days=3))),
+    ])
+
+
+async def _save_schedule(event):
+    doc = {
+        "anchor": SECTION_SCHEDULE["anchor"].isoformat(),
+        "pre_anchor": SECTION_SCHEDULE["pre_anchor"],
+        "overrides": {d.isoformat(): v for d, v in (SECTION_SCHEDULE.get("overrides") or {}).items()},
+        "forced_section": BOT_FORCE.get("section") or "",
+        "forced_until": float(BOT_FORCE.get("until") or 0),
+        "updated_at": now_ts(), "updated_by": str(event.sender_id),
+    }
+    await db.system_config.update_one({"_id": "section_schedule"}, {"$set": doc}, upsert=True)
+    await log_event("schedule", str(event.sender_id), data=doc)
+
+
+async def _handle_schedule(parts: list[str], event):
+    """Admin-only: show/set the add-day schedule and bot force without any redeploy."""
+    set_active_section(current_add_section())
+    apply_section_runtime(active_key())
+    usage = ("Usage: `schedule` | `schedule anchor YYYY-MM-DD` | "
+             "`schedule date YYYY-MM-DD agri|general` | `schedule force agri|general|off [epoch]` | `schedule reset`")
+    sub = (parts[1] if len(parts) > 1 else "show").lower()
+    try:
+        if sub in ("show", "info"):
+            pass
+        elif sub == "anchor" and len(parts) >= 3:
+            SECTION_SCHEDULE["anchor"] = datetime.strptime(parts[2], "%Y-%m-%d").date()
+            SECTION_SCHEDULE["overrides"] = {}
+            await _save_schedule(event)
+        elif sub == "date" and len(parts) >= 4:
+            key = datetime.strptime(parts[2], "%Y-%m-%d").date()
+            value = parts[3].lower()
+            if value not in SECTIONS:
+                await event.reply(usage)
+                return
+            SECTION_SCHEDULE.setdefault("overrides", {})[key] = value
+            await _save_schedule(event)
+        elif sub == "force" and len(parts) >= 3:
+            value = parts[2].lower()
+            if value == "off":
+                BOT_FORCE.update({"section": "", "until": 0.0})
+            elif value in SECTIONS:
+                until = 0.0
+                if len(parts) >= 4:
+                    try:
+                        until = float(parts[3])
+                    except ValueError:
+                        await event.reply("❌ until must be epoch seconds")
+                        return
+                BOT_FORCE.update({"section": value, "until": until})
+            else:
+                await event.reply(usage)
+                return
+            await _save_schedule(event)
+        elif sub in ("clear", "reset"):
+            SECTION_SCHEDULE.update({"anchor": SECTION_ANCHOR, "pre_anchor": "general", "overrides": {}})
+            BOT_FORCE.update({"section": "", "until": 0.0})
+            await _save_schedule(event)
+        else:
+            await event.reply(usage)
+            return
+    except ValueError:
+        await event.reply("❌ date format `YYYY-MM-DD` (example: `schedule date 2026-12-20 agri`)")
+        return
+    await event.reply(_schedule_text())
+
+
 if admin_client:
     @admin_client.on(events.NewMessage(incoming=True))
     async def admin_handler(event):
@@ -2788,6 +2943,9 @@ if admin_client:
         if not parts:
             return
         c = parts[0]
+        if c == "schedule":
+            await _handle_schedule(parts, event)
+            return
         # Section commands: optional 2nd token `agri|general`; default aaj ka add-day.
         # Account-only commands (dm/warmup/revive/role/...) section-independent hain.
         section_cmds = {"pause", "resume", "breaker", "cap", "pace", "harvest", "channel",
@@ -3135,6 +3293,7 @@ async def delayed_engine_start():
 async def lifespan(app: FastAPI):
     global is_engine_running
     await db.connect()
+    await load_section_schedule()
     is_engine_running = True
     background_tasks.append(asyncio.create_task(delayed_engine_start()))
     yield

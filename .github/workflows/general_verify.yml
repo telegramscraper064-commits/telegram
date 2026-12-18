@@ -37,8 +37,9 @@ jobs:
 
           ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
           today = datetime.datetime.now(ist).date()
-          anchor = datetime.date(2026, 12, 18)
-          section = lambda d: "agri" if ((d - anchor).days % 2 == 0) else "general"
+          anchor = datetime.date(2026, 12, 20)   # 18-19 Dec = general, 20 Dec = agri, alternate
+          section = lambda d: ("general" if d < anchor else
+                               ("agri" if ((d - anchor).days % 2 == 0) else "general"))
 
           cfg = db["system_config"]
           # Harvest ON: dono sections unpause + next loop turant round chalayega.

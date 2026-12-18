@@ -1,5 +1,5 @@
 name: General Section — simulated add-day dry run (manual)
-# v5.15: prove the 19 Dec 2026 add-day routes to the isolated `general` section
+# v5.16: prove the 18-19 Dec 2026 add-days route to `general`, 20 Dec back to `agri`
 # without touching live Telegram accounts or the production DB.
 on:
   workflow_dispatch:
@@ -31,9 +31,12 @@ jobs:
           import main
 
           day = lambda y, m, d: dt.datetime(y, m, d, 12, 0, tzinfo=main.Config.IST)
-          assert main.current_add_section(day(2026, 12, 18)) == "agri"
+          assert main.current_add_section(day(2026, 12, 18)) == "general"
           assert main.current_add_section(day(2026, 12, 19)) == "general"
           assert main.current_add_section(day(2026, 12, 20)) == "agri"
+          assert main.current_add_section(day(2026, 12, 21)) == "general"
+          assert main.SECTION_SCHEDULE["anchor"] == dt.date(2026, 12, 20)
+          assert main.SECTION_SCHEDULE["pre_anchor"] == "general"
 
           s = main.SECTIONS["general"]
           assert s["target"] == "@examupdatehubindia"
@@ -66,9 +69,10 @@ jobs:
           assert main.active_section()["config_id"] == "config"
 
           print("GENERAL_DRYRUN=PASS " + json.dumps({
-              "18_dec": "agri",
+              "18_dec": "general",
               "19_dec": "general",
               "20_dec": "agri",
+              "21_dec": "general",
               "general_target": "@examupdatehubindia",
               "general_collections": [s["queue"], s["blacklist"], s["harvest_state"], s["source_stats"], s["blocked"]],
               "cap": 200,

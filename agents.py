@@ -28,14 +28,17 @@ import os
 import time
 import traceback
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, date
 
-AGENTS_VERSION = "1.5.6-two-section"
+AGENTS_VERSION = "1.5.7-schedule"
 IST = timezone(timedelta(hours=5, minutes=30))
 NOW = time.time()
 
-# v5.15: same calendar-date lock as main.py. 18 Dec 2026 = agri, 19 Dec = general, alternate.
-SECTION_ANCHOR = datetime(2026, 12, 18).date()
+# v5.16: same bot-settable schedule as main.py (system_config._id="section_schedule").
+# Default: 18-19 Dec 2026 = general, 20 Dec = agri, 21 Dec = general, then alternate.
+SECTION_ANCHOR = date(2026, 12, 20)
+SECTION_SCHEDULE = {"anchor": SECTION_ANCHOR, "pre_anchor": "general", "overrides": {}}
+BOT_FORCE = {"section": "", "until": 0.0}
 SECTIONS = {
     "agri": {"label": "Agri", "target": "", "config_id": "config", "blacklist": "master_blacklist", "queue": "scraped_queue"},
     "general": {"label": "General", "target": "@examupdatehubindia", "config_id": "general_config",
@@ -43,9 +46,63 @@ SECTIONS = {
 }
 
 
+def _as_date(value) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    try:
+        return datetime.strptime(str(value)[:10], "%Y-%m-%d").date()
+    except Exception:
+        return SECTION_ANCHOR
+
+
+def scheduled_add_section(d: date) -> str:
+    overrides = SECTION_SCHEDULE.get("overrides") or {}
+    for key in (d, d.isoformat()):
+        if overrides.get(key) in SECTIONS:
+            return overrides[key]
+    anchor = _as_date(SECTION_SCHEDULE.get("anchor"))
+    if d < anchor:
+        pre = SECTION_SCHEDULE.get("pre_anchor") or "general"
+        return pre if pre in SECTIONS else "general"
+    return "agri" if ((d - anchor).days % 2 == 0) else "general"
+
+
+def load_section_schedule(db):
+    try:
+        doc = db.system_config.find_one({"_id": "section_schedule"}) or {}
+    except Exception as e:
+        log.warning(f"section_schedule load failed: {type(e).__name__}: {e}")
+        return
+    overrides = {}
+    for k, value in (doc.get("overrides") or {}).items():
+        try:
+            overrides[datetime.strptime(str(k)[:10], "%Y-%m-%d").date()] = value
+        except Exception:
+            continue
+    SECTION_SCHEDULE.update({
+        "anchor": _as_date(doc.get("anchor") or SECTION_ANCHOR),
+        "pre_anchor": (doc.get("pre_anchor") or "general").lower(),
+        "overrides": overrides,
+    })
+    BOT_FORCE["section"] = (doc.get("forced_section") or "").lower()
+    try:
+        BOT_FORCE["until"] = float(doc.get("forced_until") or 0)
+    except (TypeError, ValueError):
+        BOT_FORCE["until"] = 0
+
+
 def current_add_section() -> str:
-    d = datetime.now(IST).date()
-    return "agri" if ((d - SECTION_ANCHOR).days % 2 == 0) else "general"
+    force = (BOT_FORCE.get("section") or "").lower()
+    if force in SECTIONS:
+        try:
+            until = float(BOT_FORCE.get("until") or 0)
+        except (TypeError, ValueError):
+            until = 0
+        if not until or time.time() <= until:
+            return force
+    return scheduled_add_section(datetime.now(IST).date())
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("agents")
@@ -694,6 +751,7 @@ class Master:
     def __init__(self):
         from pymongo import MongoClient
         self.db = MongoClient(MONGO_URI, serverSelectionTimeoutMS=20000)["telegram_automation"]
+        load_section_schedule(self.db)
         self.b = Board()
         self.agents = [Watcher(self.db), Analyst(self.db), Coder(self.db), Manager(self.db), Updater(self.db)]
         self.reporter = Reporter(self.db)

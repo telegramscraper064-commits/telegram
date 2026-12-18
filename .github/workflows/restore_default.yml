@@ -1,7 +1,9 @@
 name: Restore default date lock (clear force)
 # Run after the temporary general shift is reviewed. Deletes FORCE_ADD_SECTION /
-# FORCE_SECTION_UNTIL from Render, redeploys, unpauses agri and removes section_override.
-# Default lock (18 Dec 2026 = agri, 19 Dec = general, alternate) then applies again.
+# FORCE_SECTION_UNTIL from Render, redeploys, and removes section_override.
+# Bot-settable schedule then applies again (18-19 Dec = general, 20 Dec = agri, alternate):
+# the section active for today is resumed and the off-day section is paused, so agri
+# stays paused through 19 Dec and general remains the only active section.
 on:
   workflow_dispatch:
 
@@ -15,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: pip install -q "pymongo[srv]"
-      - name: Clear override + restore agri
+      - name: Clear override + restore scheduled section
         env:
           MONGO_URI: ${{ secrets.MONGO_URI }}
           RENDER_API_KEY_1: ${{ secrets.RENDER_API_KEY_1 }}
@@ -66,18 +68,56 @@ jobs:
           if db is None:
               db = cl["telegram_automation"]
           cfg = db["system_config"]
-          cfg.update_one({"_id": "config"}, {"$set": {"is_paused": False, "harvest_last_round": 0}}, upsert=True)
-          ov = cfg.find_one_and_delete({"_id": "section_override"}) or {}
           ist = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+          today = datetime.datetime.now(ist).date()
+          sched = cfg.find_one({"_id": "section_schedule"}) or {}
+          anchor = datetime.date(2026, 12, 20)
+          try:
+              anchor = datetime.datetime.strptime(str(sched.get("anchor") or "")[:10], "%Y-%m-%d").date()
+          except ValueError:
+              pass
+          overrides = {}
+          for k, v in (sched.get("overrides") or {}).items():
+              try:
+                  overrides[datetime.datetime.strptime(str(k)[:10], "%Y-%m-%d").date()] = v
+              except ValueError:
+                  continue
+          forced = (sched.get("forced_section") or "").lower()
+          if forced in ("agri", "general"):
+              try:
+                  if time.time() > float(sched.get("forced_until") or 0):
+                      forced = ""
+              except (TypeError, ValueError):
+                  pass
+          if today in overrides:
+              active = overrides[today]
+          elif forced in ("agri", "general"):
+              active = forced
+          elif today < anchor:
+              active = sched.get("pre_anchor") or "general"
+          else:
+              active = "agri" if ((today - anchor).days % 2 == 0) else "general"
+          if active not in ("agri", "general"):
+              active = "general"
+          off = "general" if active == "agri" else "agri"
+          active_id = "config" if active == "agri" else "general_config"
+          off_id = "config" if off == "agri" else "general_config"
+          cfg.update_one({"_id": active_id}, {"$set": {"is_paused": False, "harvest_last_round": 0}}, upsert=True)
+          cfg.update_one({"_id": off_id}, {"$set": {"is_paused": True}}, upsert=True)
+          ov = cfg.find_one_and_delete({"_id": "section_override"}) or {}
           report = {
               "now_ist": str(datetime.datetime.now(ist)),
-              "default_lock": "18 Dec 2026 = agri, 19 Dec = general, alternate",
-              "removed_override": ov.get("section"), "agri_paused": (cfg.find_one({"_id": "config"}) or {}).get("is_paused"),
+              "default_lock": "18-19 Dec 2026 = general, 20 Dec = agri, then alternate (bot-settable)",
+              "active_section": active, "paused_section": off,
+              "removed_override": ov.get("section"),
+              "config_paused": (cfg.find_one({"_id": "config"}) or {}).get("is_paused"),
+              "general_config_paused": (cfg.find_one({"_id": "general_config"}) or {}).get("is_paused"),
               "services": services,
           }
-          db["events"].insert_one({"t": time.time(), "kind": "restore_default", "section": "agri", "data": report})
+          db["events"].insert_one({"t": time.time(), "kind": "restore_default", "section": active, "data": report})
           print("RESTORE_DEFAULT=" + json.dumps(report, indent=2, default=str))
-          assert report["agri_paused"] is False, "agri still paused"
+          assert report["config_paused"] == (off == "agri"), "agri pause state wrong"
+          assert report["general_config_paused"] == (off == "general"), "general pause state wrong"
           assert all(not s.get("still_present") for s in services if "still_present" in s), "env vars still present"
           print("RESTORE_DEFAULT=PASS")
           PY

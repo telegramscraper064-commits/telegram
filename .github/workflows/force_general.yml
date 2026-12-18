@@ -1,8 +1,8 @@
 name: Force general section now (temporary shift)
 # v5.15: user-requested manual shift. Sets FORCE_ADD_SECTION=general on the live Render
 # service, pauses agri (config.is_paused=true), resumes general, records the override in
-# system_config._id="section_override" so reports/restore can see it. Default date lock is
-# restored by clearing the env vars (restore_default.yml) or by FORCE_SECTION_UNTIL passing.
+# system_config._id="section_override" so reports/restore can see it. Default bot-settable
+# schedule is restored by clearing env vars (restore_default.yml) or by FORCE_SECTION_UNTIL passing.
 on:
   workflow_dispatch:
     inputs:

@@ -1,15 +1,15 @@
 # Telegram Automation Engine — Two Sections (agri + general)
 
-One repo, one engine (`main.py`), one shared `accounts_pool`. Two isolated data sections run on alternate IST calendar days.
+One repo, one engine (`main.py`), one shared `accounts_pool`. Two isolated data sections run on a bot-settable IST calendar-day schedule.
 
 ## Sections
 
 | Section | Target group | Add days | Collections | Config document |
 |---|---|---|---|---|
-| `agri` | `TARGET_GROUP` (existing `@agriquizworld` setup) | 18 Dec 2026, then every alternate day | `scraped_queue`, `master_blacklist`, `harvest_state`, `source_stats`, `blocked_users` | `system_config._id = "config"` |
-| `general` | `@examupdatehubindia` | 19 Dec 2026, then every alternate day | `general_scraped_queue`, `general_blacklist`, `general_harvest_state`, `general_source_stats`, `general_blocked_users` | `system_config._id = "general_config"` |
+| `agri` | `TARGET_GROUP` (existing `@agriquizworld` setup) | 20 Dec 2026, then every alternate day | `scraped_queue`, `master_blacklist`, `harvest_state`, `source_stats`, `blocked_users` | `system_config._id = "config"` |
+| `general` | `@examupdatehubindia` | 18-19 Dec 2026, 21 Dec, then every alternate day | `general_scraped_queue`, `general_blacklist`, `general_harvest_state`, `general_source_stats`, `general_blocked_users` | `system_config._id = "general_config"` |
 
-Date lock: `SECTION_ANCHOR = 2026-12-18`. Even day offset = `agri`, odd day offset = `general`. This is date-based, not uptime-based, so a restart never changes which section is active.
+Default schedule: `anchor = 2026-12-20` (that day and every even offset = `agri`, odd offset = `general`); earlier dates default to `general`. So 18-19 Dec = `general`, 20 Dec = `agri`, 21 Dec = `general`, then alternate. It is date-based, not uptime-based, so a restart never changes which section is active. The whole schedule is bot-settable (see `schedule` commands below) and stored in `system_config._id = "section_schedule"`.
 
 `agri` cap, tiers, mix and collections are unchanged from the previous engine. `general` uses cap `200/day`, tiers `T1:3, T2:4, T3:8, T4:10`, and mix `0:0:100` (100% inactive bucket).
 
@@ -53,7 +53,14 @@ quality [agri|general] min <0-100>
 mix [agri|general]
 mix [agri|general] 20,50,30
 mix [agri|general] quota <n|off>
+schedule
+schedule anchor YYYY-MM-DD
+schedule date YYYY-MM-DD agri|general
+schedule force agri|general|off [epoch]
+schedule reset
 ```
+
+`schedule` (admin-only) sets the whole add-day schedule without a redeploy. `anchor` resets date overrides; `date` pins a single day; `force` temporarily overrides the schedule (optionally until an epoch); `reset` restores the default. State lives in `system_config._id = "section_schedule"`. Priority: Render env force (`FORCE_ADD_SECTION`) > bot `schedule force` > date schedule.
 
 Account-level commands (`revive`, `tier`, `role`, `dm`, `warmup`, `spamcheck`, `events`) remain shared across both sections.
 
@@ -65,10 +72,10 @@ Manual GitHub workflow `General Section — enable harvest + verify` (`.github/w
 
 ### Temporary manual section shift (override)
 
-Default date lock (18 Dec 2026 = agri, 19 Dec = general, then alternate) is unchanged. For an immediate one-off shift:
+Default bot-settable schedule (18-19 Dec 2026 = general, 20 Dec = agri, then alternate) is unchanged. For an immediate one-off shift:
 
 1. `Force general section now` (`.github/workflows/force_general.yml`) sets `FORCE_ADD_SECTION=general` + `FORCE_SECTION_UNTIL` on Render, redeploys, pauses `config` (agri) and resumes `general_config`. It records `system_config._id="section_override"` and a `force_general` audit event.
 2. `General harvest report` (`.github/workflows/general_harvest_report.yml`) waits (default 15 min, configurable) and prints queue/harvest-state/source-stats/events counts plus the override state.
-3. `Restore default date lock` (`.github/workflows/restore_default.yml`) deletes the two Render env vars, redeploys, unpauses agri and removes `section_override`. The original calendar lock applies again.
+3. `Restore default date lock` (`.github/workflows/restore_default.yml`) deletes the two Render env vars, redeploys, and removes `section_override`. The bot-settable schedule applies again. Agri stays paused until its 20 Dec turn; general remains active through 19 Dec.
 
 `FORCE_SECTION_UNTIL` is an epoch-second string; blank `hours` input in workflow 1 means "until 23:59:59 IST today". Removing the env vars (or letting `until` pass) restores the default lock automatically.
