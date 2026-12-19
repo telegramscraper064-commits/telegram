@@ -110,7 +110,12 @@ jobs:
                               "creator": bool(getattr(ent, "creator", False)),
                               "has_admin_rights": bool(getattr(ent, "admin_rights", None)),
                               "participants_count": getattr(fc, "participants_count", None),
-                              "default_banned_rights": str(getattr(fc, "default_banned_rights", None))[:260],
+                              "antispam": getattr(fc, "antispam", None),
+                              "join_to_send": getattr(ent, "join_to_send", None),
+                              "join_request": getattr(ent, "join_request", None),
+                              "slowmode_enabled": getattr(ent, "slowmode_enabled", None),
+                              "default_banned_rights": (ent.default_banned_rights.to_dict() if getattr(ent, "default_banned_rights", None) else None),
+                              "banned_rights": (ent.banned_rights.to_dict() if getattr(ent, "banned_rights", None) else None),
                               "about": str(getattr(fc, "about", "") or "")[:80],
                           }
                       except Exception as e:
