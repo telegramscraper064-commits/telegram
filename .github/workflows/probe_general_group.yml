@@ -50,7 +50,9 @@ jobs:
           print("EXPORT_LINK", st3, "ok" if link else json.dumps(inv)[:400])
           if link:
               cl = MongoClient(os.environ["MONGO_URI"], serverSelectionTimeoutMS=20000)
-              db = cl.get_default_database() or cl["telegram_automation"]
+              db = cl.get_default_database()
+              if db is None:
+                  db = cl["telegram_automation"]
               db["system_config"].update_one({"_id": "general_config"}, {"$set": {"invite_link": link}})
               print("SAVED_INVITE_LINK_TO=system_config.general_config.invite_link")
           # also probe TELEGRAM_CHAT_ID (notification chat)
