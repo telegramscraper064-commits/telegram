@@ -1,0 +1,61 @@
+name: Render App Logs (manual)
+# Fetches recent app logs from the active Render service for diagnostics.
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: 'How many minutes back to fetch'
+        required: false
+        default: '20'
+
+permissions:
+  contents: read
+
+jobs:
+  logs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Recent app logs
+        env:
+          K1: ${{ secrets.RENDER_API_KEY_1 }}
+          S1: ${{ secrets.SERVICE_ID_1 }}
+          K2: ${{ secrets.RENDER_API_KEY_2 }}
+          S2: ${{ secrets.SERVICE_ID_2 }}
+          MINUTES: ${{ github.event.inputs.minutes || '20' }}
+        run: |
+          python3 - <<'PY'
+          import datetime as dt, json, os, urllib.parse, urllib.request, urllib.error
+          def api(key, path):
+              req = urllib.request.Request("https://api.render.com/v1" + path,
+                    headers={"Authorization": f"Bearer {key}", "Accept": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      return r.status, json.loads(r.read() or b"null")
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode()[:500]
+          mins = float(os.environ.get("MINUTES") or 20)
+          now = dt.datetime.now(dt.timezone.utc)
+          start = (now - dt.timedelta(minutes=mins)).isoformat().replace("+00:00", "Z")
+          end = (now + dt.timedelta(minutes=1)).isoformat().replace("+00:00", "Z")
+          for key, sid in ((os.environ["K1"], os.environ["S1"]), (os.environ["K2"], os.environ["S2"])):
+              st, svc = api(key, f"/services/{sid}")
+              if not isinstance(svc, dict):
+                  print("SERVICE_ERR", sid, st, str(svc)[:200]); continue
+              name = svc.get("name")
+              if svc.get("suspended") == "suspended":
+                  print(f"== {name}: suspended, skip =="); continue
+              st, owners = api(key, "/owners")
+              owner = (owners[0].get("owner") or {}).get("id", "") if isinstance(owners, list) and owners else ""
+              print(f"== {name} sid={sid} owner={owner} ==")
+              q = urllib.parse.urlencode({"ownerId": owner, "resource": sid, "type": "app",
+                                          "startTime": start, "endTime": end, "limit": 100,
+                                          "direction": "backward"})
+              st, body = api(key, "/logs?" + q)
+              print(f"-- logs -> {st} --")
+              if isinstance(body, dict):
+                  for item in body.get("logs", []):
+                      print(item.get("timestamp", ""), item.get("message", ""))
+              else:
+                  print(str(body)[:3000])
+          PY
