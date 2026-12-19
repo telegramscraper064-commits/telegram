@@ -99,6 +99,16 @@ jobs:
                           out["participant"] = True
                       except Exception as e:
                           out["participant"] = f"{type(e).__name__}: {e}"[:100]
+                      # 3b) owner/admin can export an invite link for the engine's invite-link fallback
+                      try:
+                          from telethon.tl.functions.messages import ExportChatInviteRequest
+                          inv = await client(ExportChatInviteRequest(ent))
+                          link = getattr(inv, "link", "") or ""
+                          if link:
+                              db["system_config"].update_one({"_id": "general_config"}, {"$set": {"invite_link": link}})
+                              out["invite_link_saved"] = True
+                      except Exception as e:
+                          out["invite_export_err"] = f"{type(e).__name__}: {e}"[:120]
                   # 4) how many dialogs total visible
                   try:
                       out["dialog_count"] = len(await client.get_dialogs(limit=100))
