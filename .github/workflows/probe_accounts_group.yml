@@ -58,6 +58,15 @@ jobs:
                   out["authorized"] = await client.is_user_authorized()
                   me = await client.get_me()
                   out["me"] = getattr(me, "username", None) or getattr(me, "id", None)
+                  # 0) try resolving likely usernames
+                  from telethon.tl.functions.contacts import ResolveUsernameRequest
+                  for uname in ("examupdatehubindia",):
+                      try:
+                          r = await client(ResolveUsernameRequest(uname))
+                          ch = [(c.id, getattr(c, "title", "")) for c in (r.chats or [])]
+                          out["uname_" + uname] = ch
+                      except Exception as e:
+                          out["uname_" + uname] = type(e).__name__
                   # 1) get_entity(int)
                   ent = None
                   try:
