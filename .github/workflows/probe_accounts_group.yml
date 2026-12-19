@@ -99,6 +99,22 @@ jobs:
                           out["participant"] = True
                       except Exception as e:
                           out["participant"] = f"{type(e).__name__}: {e}"[:100]
+                      try:
+                          from telethon.tl.functions.channels import GetFullChannelRequest
+                          full = await client(GetFullChannelRequest(ent))
+                          fc = getattr(full, "full_chat", None)
+                          out["channel_info"] = {
+                              "title": str(getattr(ent, "title", ""))[:60],
+                              "megagroup": bool(getattr(ent, "megagroup", False)),
+                              "broadcast": bool(getattr(ent, "broadcast", False)),
+                              "creator": bool(getattr(ent, "creator", False)),
+                              "has_admin_rights": bool(getattr(ent, "admin_rights", None)),
+                              "participants_count": getattr(fc, "participants_count", None),
+                              "default_banned_rights": str(getattr(fc, "default_banned_rights", None))[:260],
+                              "about": str(getattr(fc, "about", "") or "")[:80],
+                          }
+                      except Exception as e:
+                          out["channel_info_err"] = f"{type(e).__name__}: {e}"[:140]
                       # 3b) owner/admin can export an invite link for the engine's invite-link fallback
                       try:
                           from telethon.tl.functions.messages import ExportChatInviteRequest

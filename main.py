@@ -90,7 +90,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.17.1-targetfix"
+VERSION = "5.17.2-targetfix"
 
 
 # ==========================================================
@@ -1269,7 +1269,18 @@ async def _section_invite_link() -> str:
 
 async def _join_by_invite(client: TelegramClient, inv: str):
     try:
-        return (await client(ImportChatInviteRequest(inv))).chats[0]
+        res = await client(ImportChatInviteRequest(inv))
+        # Telethon 1.44 (Layer 176+): ImportChatInvite returns messages.ChatInviteJoinResultOk(updates=Updates).
+        # Older versions returned Updates directly. Normalize both.
+        obj = getattr(res, "updates", None) or res
+        chats = getattr(obj, "chats", None) or getattr(res, "chats", None) or []
+        if chats:
+            return chats[0]
+        info = await client(CheckChatInviteRequest(inv))
+        chat = getattr(info, "chat", None)
+        if chat is not None:
+            return await client.get_entity(chat)
+        raise RuntimeError("invite join returned no chat")
     except UserAlreadyParticipantError:
         info = await client(CheckChatInviteRequest(inv))
         return await client.get_entity(getattr(info, "chat", None) or info)
