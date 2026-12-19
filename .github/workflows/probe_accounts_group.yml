@@ -1,0 +1,109 @@
+name: Probe engine accounts in general group (manual)
+# Diagnostics: check whether engine account sessions can resolve/see the general target group.
+on:
+  workflow_dispatch:
+    inputs:
+      chat_id:
+        description: 'Target chat id (numeric)'
+        required: false
+        default: '-1005681917446'
+      accounts:
+        description: 'Comma separated account_ids (empty = pick up to 3 active)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - run: pip install -q telethon "pymongo[srv]"
+      - name: Probe accounts
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          CHAT_ID: ${{ github.event.inputs.chat_id || '-1005681917446' }}
+          ACCOUNTS: ${{ github.event.inputs.accounts || '' }}
+        run: |
+          python3 - <<'PY'
+          import asyncio, json, os
+          from pymongo import MongoClient
+          from telethon import TelegramClient
+          from telethon.sessions import StringSession
+          from telethon.tl.functions.channels import GetParticipantRequest
+          from telethon.utils import get_peer_id
+
+          tid = int(os.environ["CHAT_ID"])
+          cl = MongoClient(os.environ["MONGO_URI"], serverSelectionTimeoutMS=20000)
+          db = cl.get_default_database() or cl["telegram_automation"]
+          wanted = [x.strip() for x in (os.environ.get("ACCOUNTS") or "").split(",") if x.strip()]
+          if wanted:
+              accs = list(db["accounts_pool"].find({"account_id": {"$in": wanted}}))
+          else:
+              accs = list(db["accounts_pool"].find({"state": {"$in": ["active"]}, "session_string": {"$nin": [None, ""]}}).limit(3))
+
+          async def probe(a):
+              acc = a.get("account_id")
+              out = {"acc": acc}
+              client = TelegramClient(StringSession(a["session_string"]), int(os.environ["API_ID"]), os.environ["API_HASH"],
+                                      connection_retries=2, retry_delay=2, auto_reconnect=False)
+              try:
+                  await client.connect()
+                  out["authorized"] = await client.is_user_authorized()
+                  me = await client.get_me()
+                  out["me"] = getattr(me, "username", None) or getattr(me, "id", None)
+                  # 1) get_entity(int)
+                  ent = None
+                  try:
+                      ent = await client.get_entity(tid)
+                      out["get_entity_int"] = "OK " + str(getattr(ent, "title", ""))[:40]
+                  except Exception as e:
+                      out["get_entity_int"] = f"{type(e).__name__}: {e}"[:120]
+                  # 2) dialog cache search
+                  if ent is None:
+                      try:
+                          async for d in client.iter_dialogs(limit=200):
+                              e = getattr(d, "entity", None)
+                              try:
+                                  pid = get_peer_id(e)
+                              except Exception:
+                                  pid = None
+                              if pid == tid or getattr(d, "id", None) == tid:
+                                  ent = e
+                                  out["found_in_dialogs"] = True
+                                  out["title"] = str(getattr(e, "title", ""))[:60]
+                                  break
+                      except Exception as e:
+                          out["dialogs_err"] = f"{type(e).__name__}: {e}"[:120]
+                  if ent is None:
+                      out["found_in_dialogs"] = False
+                  # 3) participant check
+                  if ent is not None:
+                      try:
+                          await client(GetParticipantRequest(ent, "me"))
+                          out["participant"] = True
+                      except Exception as e:
+                          out["participant"] = f"{type(e).__name__}: {e}"[:100]
+                  # 4) how many dialogs total visible
+                  try:
+                      out["dialog_count"] = len(await client.get_dialogs(limit=100))
+                  except Exception as e:
+                      out["dialog_count_err"] = type(e).__name__
+              except Exception as e:
+                  out["error"] = f"{type(e).__name__}: {e}"[:200]
+              finally:
+                  try:
+                      await client.disconnect()
+                  except Exception:
+                      pass
+              print("PROBE=" + json.dumps(out, ensure_ascii=True, default=str), flush=True)
+
+          async def runner():
+              for a in accs:
+                  await probe(a)
+          asyncio.run(runner())
+          PY
