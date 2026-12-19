@@ -65,6 +65,7 @@ from pymongo.errors import BulkWriteError
 
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
+from telethon.utils import get_peer_id as _telethon_peer_id
 from telethon.tl.types import (InputPeerUser, InputUser, User, UserStatusOnline, UserStatusRecently, UserStatusLastWeek,
                                UserStatusLastMonth, UserStatusOffline, UserStatusEmpty, UserProfilePhotoEmpty)
 from telethon.tl.functions.users import GetUsersRequest, GetFullUserRequest
@@ -89,7 +90,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.16-schedule"
+VERSION = "5.17-targetfix"
 
 
 # ==========================================================
@@ -1242,24 +1243,83 @@ async def global_adds_today() -> int:
     return await sec_col("blacklist").count_documents({"added_at": {"$gt": ist_day_start_ts()}})
 
 
+def _invite_hash(link: str) -> str:
+    """Extract invite hash from t.me/+hash, t.me/joinchat/hash, +hash or bare hash."""
+    s = (link or "").strip()
+    if not s:
+        return ""
+    if "joinchat/" in s:
+        return s.split("joinchat/")[-1].strip("/")
+    if "/+" in s:
+        return s.split("/+")[-1].strip("/")
+    if s.startswith("+"):
+        return s[1:].strip("/")
+    return ""
+
+
+async def _section_invite_link() -> str:
+    """Optional invite link fallback for a private target group (active section config doc)."""
+    try:
+        cid = active_section()["config_id"]
+        doc = await db.system_config.find_one({"_id": cid}, {"invite_link": 1, "target_invite": 1}) or {}
+        return str(doc.get("invite_link") or doc.get("target_invite") or "").strip()
+    except Exception:
+        return ""
+
+
+async def _join_by_invite(client: TelegramClient, inv: str):
+    try:
+        return (await client(ImportChatInviteRequest(inv))).chats[0]
+    except UserAlreadyParticipantError:
+        info = await client(CheckChatInviteRequest(inv))
+        return await client.get_entity(getattr(info, "chat", None) or info)
+    except InviteHashExpiredError:
+        raise RuntimeError("TARGET_GROUP invite expired")
+
+
+async def _resolve_numeric_channel(client: TelegramClient, tid: int):
+    """Resolve a numeric supergroup id even without a cached access_hash.
+    Telethon get_entity(str) treats '-100...' as a phone number, so numeric targets need int.
+    Order: session cache -> refresh dialog cache (account already in group) -> retry."""
+    try:
+        return await client.get_entity(tid)
+    except Exception:
+        pass
+    try:
+        async for d in client.iter_dialogs(limit=300):
+            ent = getattr(d, "entity", None)
+            if ent is None:
+                continue
+            try:
+                pid = _telethon_peer_id(ent)
+            except Exception:
+                pid = getattr(d, "id", None)
+            if pid == tid or getattr(d, "id", None) == tid:
+                return ent
+    except Exception as e:
+        logger.info(f"dialog refresh for {tid}: {type(e).__name__}: {e}")
+    try:
+        return await client.get_entity(tid)
+    except Exception:
+        return None
+
+
 async def join_target(client: TelegramClient):
     target = (active_section().get("target") or Config.TARGET_GROUP).strip()
-    inv = None
-    if "joinchat/" in target:
-        inv = target.split("joinchat/")[-1].strip("/")
-    elif "/+" in target:
-        inv = target.split("/+")[-1].strip("/")
-    elif target.startswith("+"):
-        inv = target[1:]
+    inv = _invite_hash(target)
     if inv:
-        try:
-            return (await client(ImportChatInviteRequest(inv))).chats[0]
-        except UserAlreadyParticipantError:
-            info = await client(CheckChatInviteRequest(inv))
-            return await client.get_entity(getattr(info, "chat", None) or info)
-        except InviteHashExpiredError:
-            raise RuntimeError("TARGET_GROUP invite expired")
-    ent = await client.get_entity(target)
+        return await _join_by_invite(client, inv)
+    if re.fullmatch(r"-?\d+", target):
+        ent = await _resolve_numeric_channel(client, int(target))
+        if ent is None:
+            fallback = _invite_hash(await _section_invite_link())
+            if fallback:
+                return await _join_by_invite(client, fallback)
+            raise RuntimeError(
+                f"target {target} not resolvable for this account (not in dialogs); "
+                f"join the group once or set invite_link in active section config")
+    else:
+        ent = await client.get_entity(target)
     # v5.11 human-like: har session "join" mat bhejo — pehle dekho member hoon ya nahi (phone app bhi yahi karta hai)
     try:
         await client(GetParticipantRequest(ent, "me"))

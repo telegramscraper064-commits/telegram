@@ -1,0 +1,59 @@
+name: Probe general group (manual)
+# Diagnostics: check bot access to the general target group, export invite link into general_config.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: pip install -q "pymongo[srv]"
+      - name: Probe Telegram group + save invite link
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          TARGET_CHAT_ID: "-1005681917446"
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error, urllib.parse
+          from pymongo import MongoClient
+
+          token = os.environ["TELEGRAM_BOT_TOKEN"]
+          target = os.environ["TARGET_CHAT_ID"]
+
+          def bot(method, **params):
+              url = f"https://api.telegram.org/bot{token}/{method}"
+              data = urllib.parse.urlencode(params).encode()
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=30) as r:
+                      return r.status, json.loads(r.read())
+              except urllib.error.HTTPError as e:
+                  return e.code, json.loads(e.read() or b"{}")
+
+          st, me = bot("getMe")
+          print("GETME", st, json.dumps(me.get("result", {}), ensure_ascii=True))
+          st, chat = bot("getChat", chat_id=target)
+          print("GETCHAT", st, json.dumps(chat, ensure_ascii=True)[:1000])
+          result = chat.get("result") or {}
+          username = result.get("username")
+          if username:
+              print("PUBLIC_USERNAME=@" + username)
+          st2, member = bot("getChatMember", chat_id=target, user_id=(me.get("result") or {}).get("id"))
+          print("BOT_MEMBER", st2, json.dumps(member.get("result", {}), ensure_ascii=True)[:800])
+          st3, inv = bot("exportChatInviteLink", chat_id=target)
+          link = (inv.get("result") or "") if st3 == 200 else ""
+          print("EXPORT_LINK", st3, "ok" if link else json.dumps(inv)[:400])
+          if link:
+              cl = MongoClient(os.environ["MONGO_URI"], serverSelectionTimeoutMS=20000)
+              db = cl.get_default_database() or cl["telegram_automation"]
+              db["system_config"].update_one({"_id": "general_config"}, {"$set": {"invite_link": link}})
+              print("SAVED_INVITE_LINK_TO=system_config.general_config.invite_link")
+          # also probe TELEGRAM_CHAT_ID (notification chat)
+          st4, nchat = bot("getChat", chat_id=os.environ.get("TELEGRAM_CHAT_ID", ""))
+          print("NOTIFY_CHAT", st4, json.dumps((nchat.get("result") or {}).get("title") or nchat, ensure_ascii=True)[:400])
+          PY
