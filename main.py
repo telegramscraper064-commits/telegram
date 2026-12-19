@@ -90,7 +90,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.17-targetfix"
+VERSION = "5.17.1-targetfix"
 
 
 # ==========================================================
@@ -1310,11 +1310,22 @@ async def join_target(client: TelegramClient):
     if inv:
         return await _join_by_invite(client, inv)
     if re.fullmatch(r"-?\d+", target):
-        ent = await _resolve_numeric_channel(client, int(target))
+        tid = int(target)
+        ent = None
+        try:
+            ent = await client.get_entity(tid)   # cached access_hash (same connection)
+        except Exception:
+            ent = None
         if ent is None:
             fallback = _invite_hash(await _section_invite_link())
             if fallback:
-                return await _join_by_invite(client, fallback)
+                try:
+                    return await _join_by_invite(client, fallback)
+                except Exception as e:
+                    logger.info(f"invite fallback for {target} failed: {type(e).__name__}: {e}")
+        if ent is None:
+            ent = await _resolve_numeric_channel(client, tid)
+        if ent is None:
             raise RuntimeError(
                 f"target {target} not resolvable for this account (not in dialogs); "
                 f"join the group once or set invite_link in active section config")

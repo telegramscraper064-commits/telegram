@@ -110,6 +110,6 @@ jobs:
           }
           print("GENERAL_HARVEST_REPORT=" + json.dumps(report, indent=2, default=str))
           assert report["general"]["target"] == "-1005681917446", "wrong target"
-          assert report["agri"]["is_paused"] is True, "agri not paused"
+          assert report["general"]["is_paused"] is False, "general is paused"
           print("GENERAL_HARVEST_REPORT=PASS")
           PY
