@@ -7,7 +7,7 @@ One repo, one engine (`main.py`), one shared `accounts_pool`. Two isolated data 
 | Section | Target group | Add days | Collections | Config document |
 |---|---|---|---|---|
 | `agri` | `TARGET_GROUP` (existing `@agriquizworld` setup) | 20 Dec 2026, then every alternate day | `scraped_queue`, `master_blacklist`, `harvest_state`, `source_stats`, `blocked_users` | `system_config._id = "config"` |
-| `general` | `@examupdatehubindia` | 18-19 Dec 2026, 21 Dec, then every alternate day | `general_scraped_queue`, `general_blacklist`, `general_harvest_state`, `general_source_stats`, `general_blocked_users` | `system_config._id = "general_config"` |
+| `general` | `-1005681917446` | 18-19 Dec 2026, 21 Dec, then every alternate day | `general_scraped_queue`, `general_blacklist`, `general_harvest_state`, `general_source_stats`, `general_blocked_users` | `system_config._id = "general_config"` |
 
 Default schedule: `anchor = 2026-12-20` (that day and every even offset = `agri`, odd offset = `general`); earlier dates default to `general`. So 18-19 Dec = `general`, 20 Dec = `agri`, 21 Dec = `general`, then alternate. It is date-based, not uptime-based, so a restart never changes which section is active. The whole schedule is bot-settable (see `schedule` commands below) and stored in `system_config._id = "section_schedule"`.
 

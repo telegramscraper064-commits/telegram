@@ -1,6 +1,6 @@
 name: Sync agri admins → general (invite rights, anonymous)
 # Manual one-off: take every human admin of the agri group (@agriquizworld by default),
-# give them add-member rights on @examupdatehubindia and turn "remain anonymous" ON.
+# give them add-member rights on -1005681917446 and turn "remain anonymous" ON.
 # Uses WATCHER_SESSION first, falls back to TELEGRAM_BOT_TOKEN if the watcher lacks
 # add-admin rights in the general group. The promoting account is never demoted/changed.
 on:
@@ -29,7 +29,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           MONGO_URI: ${{ secrets.MONGO_URI }}
           AGRI_GROUP: ${{ secrets.TARGET_GROUP || 'agriquizworld' }}
-          GENERAL_GROUP: '@examupdatehubindia'
+          GENERAL_GROUP: '-1005681917446'
           DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
         run: |
           python3 - <<'PY'
@@ -43,7 +43,7 @@ jobs:
           API_ID = int(os.environ.get("API_ID") or 0)
           API_HASH = os.environ.get("API_HASH", "")
           AGRI = os.environ.get("AGRI_GROUP") or "agriquizworld"
-          GENERAL = os.environ.get("GENERAL_GROUP") or "@examupdatehubindia"
+          GENERAL = os.environ.get("GENERAL_GROUP") or "-1005681917446"
           DRY = (os.environ.get("DRY_RUN") or "").strip().lower() in ("1", "true", "yes")
           RIGHTS = ChatAdminRights(
               add_admins=False, change_info=False, invite_users=True, ban_users=False,

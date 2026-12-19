@@ -1,5 +1,5 @@
 name: General Section — enable harvest + verify (manual)
-# v5.15: one-shot check for the isolated `general` section (@examupdatehubindia).
+# v5.15: one-shot check for the isolated `general` section (-1005681917446).
 # Enables harvest (unpauses + resets round), verifies config/collections/date-lock, logs an audit event.
 on:
   workflow_dispatch:
@@ -48,7 +48,7 @@ jobs:
 
           set_doc = {
               "section": "general",
-              "target": "@examupdatehubindia",
+              "target": "-1005681917446",
               "is_paused": False,
               "harvest_last_round": 0,
               "daily_cap": 200,
@@ -89,10 +89,10 @@ jobs:
               "collections": sorted(expected_cols & live_cols),
           }
           db["events"].insert_one({"t": time.time(), "kind": "general_section_verify",
-                                   "section": "general", "target": "@examupdatehubindia", "data": report})
+                                   "section": "general", "target": "-1005681917446", "data": report})
 
           print("GENERAL_SECTION_VERIFY=" + json.dumps(report, indent=2))
-          assert report["general"]["target"] == "@examupdatehubindia", "wrong target"
+          assert report["general"]["target"] == "-1005681917446", "wrong target"
           assert report["general"]["sources"] == 50, f"expected 50 sources, got {report['general']['sources']}"
           assert report["general"]["cap"] == 200, "wrong cap"
           assert report["general"]["mix"] == [0, 0, 100], "wrong mix"

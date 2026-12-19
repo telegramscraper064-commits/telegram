@@ -1,7 +1,7 @@
 """
 Telegram Automation Engine — v5.15 "Two-Section"
 ================================================
-v5.16: `agri` (existing, locked) + `general` (@examupdatehubindia, isolated collections).
+v5.16: `agri` (existing, locked) + `general` (-1005681917446, isolated collections).
 Add-day schedule Telegram admin bot se set hota hai (`schedule` command): default 18-19 Dec 2026 = general,
 20 Dec = agri, 21 Dec = general, phir alternate. DB source: system_config._id="section_schedule".
 
@@ -95,7 +95,7 @@ VERSION = "5.16-schedule"
 # ==========================================================
 # TWO-SECTION SETUP (v5.15)
 #   agri       : @agriquizworld      -> existing collections/config, UNCHANGED behaviour/cap
-#   general    : @examupdatehubindia -> isolated general_* collections/config
+#   general    : -1005681917446 -> isolated general_* collections/config
 #   Add-day is bot-settable via system_config._id="section_schedule" (admin command `schedule`).
 #   Default: 18-19 Dec 2026 = general, 20 Dec = agri, 21 Dec = general, then alternate.
 #   Both harvesters can keep queues warm; add/inject only runs for the active calendar day.
@@ -135,7 +135,7 @@ SECTIONS = {
     },
     "general": {
         "label": "General Exam",
-        "target": "@examupdatehubindia",
+        "target": "-1005681917446",
         "config_id": "general_config",
         "queue": "general_scraped_queue",
         "blacklist": "general_blacklist",

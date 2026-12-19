@@ -109,7 +109,7 @@ jobs:
               "top_harvest_state": hs_top, "top_source_stats": ss_top, "recent_general_events": recent,
           }
           print("GENERAL_HARVEST_REPORT=" + json.dumps(report, indent=2, default=str))
-          assert report["general"]["target"] == "@examupdatehubindia", "wrong target"
+          assert report["general"]["target"] == "-1005681917446", "wrong target"
           assert report["agri"]["is_paused"] is True, "agri not paused"
           print("GENERAL_HARVEST_REPORT=PASS")
           PY

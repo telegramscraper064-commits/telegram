@@ -73,7 +73,7 @@ jobs:
 
           cfg.update_one({"_id": "config"}, {"$set": {"is_paused": True}}, upsert=True)
           gset = {
-              "section": "general", "target": "@examupdatehubindia",
+              "section": "general", "target": "-1005681917446",
               "is_paused": False, "harvest_last_round": 0,
               "daily_cap": 200, "tier_daily": {"1": 3, "2": 4, "3": 8, "4": 10},
               "active_mix": [0, 0, 100], "active_quota": 0,
@@ -127,7 +127,7 @@ jobs:
           print("FORCE_GENERAL=" + json.dumps(report, indent=2))
           assert report["agri_paused"] is True, "agri not paused"
           assert report["general"]["is_paused"] is False, "general still paused"
-          assert report["general"]["target"] == "@examupdatehubindia", "wrong target"
+          assert report["general"]["target"] == "-1005681917446", "wrong target"
           assert report["general_sources"] == 50, f"expected 50 sources, got {report['general_sources']}"
           assert any(s.get("put", {}).get("FORCE_ADD_SECTION") == 200 for s in services), "env PUT failed on all services"
           print("FORCE_GENERAL=PASS")

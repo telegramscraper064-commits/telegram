@@ -22,7 +22,7 @@ jobs:
           API_ID: "0"
           API_HASH: "dryrun"
           MONGO_URI: "mongodb://localhost:27017"
-          TARGET_GROUP: "@examupdatehubindia"
+          TARGET_GROUP: "@agriquizworld"
           BOT_TOKEN: "dryrun"
           ADMIN_USERNAME: "dryrun"
         run: |
@@ -39,7 +39,7 @@ jobs:
           assert main.SECTION_SCHEDULE["pre_anchor"] == "general"
 
           s = main.SECTIONS["general"]
-          assert s["target"] == "@examupdatehubindia"
+          assert s["target"] == "-1005681917446"
           assert s["config_id"] == "general_config"
           assert s["queue"] == "general_scraped_queue"
           assert s["blacklist"] == "general_blacklist"
@@ -56,7 +56,7 @@ jobs:
           main.set_active_section("general")
           main.apply_section_runtime("general")
           assert main.active_key() == "general"
-          assert main.active_section()["target"] == "@examupdatehubindia"
+          assert main.active_section()["target"] == "-1005681917446"
           assert main.Config.GLOBAL_MAX_ADDS_PER_DAY == 200
           assert main.Config.TIER_DAILY == {1: 3, 2: 4, 3: 8, 4: 10}
           assert main.Config.ACTIVE_MIX == (0, 0, 100)
@@ -73,7 +73,7 @@ jobs:
               "19_dec": "general",
               "20_dec": "agri",
               "21_dec": "general",
-              "general_target": "@examupdatehubindia",
+              "general_target": "-1005681917446",
               "general_collections": [s["queue"], s["blacklist"], s["harvest_state"], s["source_stats"], s["blocked"]],
               "cap": 200,
               "tiers": {1: 3, 2: 4, 3: 8, 4: 10},
