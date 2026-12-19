@@ -90,7 +90,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.17.2-targetfix"
+VERSION = "5.17.3-targetfix"
 
 
 # ==========================================================
@@ -242,6 +242,42 @@ async def load_section_schedule():
     logger.info(f"📆 section schedule loaded: anchor={SECTION_SCHEDULE['anchor']} "
                 f"pre={SECTION_SCHEDULE['pre_anchor']} overrides={len(overrides)} "
                 f"bot_force={BOT_FORCE['section'] or 'off'}")
+
+
+def _today_ist() -> str:
+    return datetime.now(Config.IST).date().isoformat()
+
+
+async def sync_section_pauses_for_today(reason: str = ""):
+    """Schedule activation: today's add-section unpaused, off-day section paused.
+    Runs on startup, IST-day rollover, force expiry/change, and bot schedule changes that
+    switch today's active section. Manual pause/resume on the same day is preserved."""
+    key = current_add_section()
+    off = "general" if key == "agri" else "agri"
+    await db.system_config.update_one({"_id": SECTIONS[key]["config_id"]}, {"$set": {"is_paused": False}}, upsert=True)
+    await db.system_config.update_one({"_id": SECTIONS[off]["config_id"]}, {"$set": {"is_paused": True}}, upsert=True)
+    today = _today_ist()
+    await db.system_config.update_one(
+        {"_id": "section_schedule"},
+        {"$set": {"auto_pause_day": today, "auto_pause_active": key, "auto_pause_at": now_ts()}},
+        upsert=True,
+    )
+    logger.info(f"📆 schedule pause sync ({reason}): active={key} unpaused, {off} paused [{today}]")
+    await log_event("schedule_sync", "system", data={"day": today, "active": key, "paused": off, "reason": reason})
+
+
+async def schedule_pause_watch():
+    """Checks once a minute: new IST day or bot force expiry/change → re-sync section pause flags."""
+    while is_engine_running:
+        try:
+            key = current_add_section()
+            doc = await db.system_config.find_one(
+                {"_id": "section_schedule"}, {"auto_pause_day": 1, "auto_pause_active": 1}) or {}
+            if doc.get("auto_pause_day") != _today_ist() or doc.get("auto_pause_active") != key:
+                await sync_section_pauses_for_today("tick")
+        except Exception as e:
+            logger.warning(f"schedule pause watch: {type(e).__name__}: {e}")
+        await asyncio.sleep(60)
 
 
 def set_active_section(key: str):
@@ -2968,6 +3004,7 @@ async def _handle_schedule(parts: list[str], event):
     """Admin-only: show/set the add-day schedule and bot force without any redeploy."""
     set_active_section(current_add_section())
     apply_section_runtime(active_key())
+    before_active = current_add_section()
     usage = ("Usage: `schedule` | `schedule anchor YYYY-MM-DD` | "
              "`schedule date YYYY-MM-DD agri|general` | `schedule force agri|general|off [epoch]` | `schedule reset`")
     sub = (parts[1] if len(parts) > 1 else "show").lower()
@@ -3013,6 +3050,10 @@ async def _handle_schedule(parts: list[str], event):
     except ValueError:
         await event.reply("❌ date format `YYYY-MM-DD` (example: `schedule date 2026-12-20 agri`)")
         return
+    if current_add_section() != before_active:
+        await sync_section_pauses_for_today(f"bot_schedule:{sub}")
+        set_active_section(current_add_section())
+        apply_section_runtime(active_key())
     await event.reply(_schedule_text())
 
 
@@ -3377,6 +3418,7 @@ async def lifespan(app: FastAPI):
     await db.connect()
     await load_section_schedule()
     is_engine_running = True
+    background_tasks.append(asyncio.create_task(schedule_pause_watch()))
     background_tasks.append(asyncio.create_task(delayed_engine_start()))
     yield
     logger.info("🛑 shutting down")
