@@ -1,0 +1,112 @@
+name: Fix group default permissions (manual)
+# Admin/owner session se group ki default member permissions update karta hai.
+# Default: sirf `invite_users` allow karta hai (baaki current rights preserve).
+# Usage: inputs account_id=<owner account in accounts_pool>, chat_id=-100..., allow=invite_users
+on:
+  workflow_dispatch:
+    inputs:
+      account_id:
+        description: 'Owner/admin account_id in accounts_pool'
+        required: true
+        default: '8787291649'
+      chat_id:
+        description: 'Numeric supergroup id'
+        required: true
+        default: '-1005681917446'
+      allow:
+        description: 'Comma-separated rights to allow (invite_users, send_messages, send_media, ...) or ALL'
+        required: false
+        default: 'invite_users'
+
+permissions:
+  contents: read
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - run: pip install -q telethon "pymongo[srv]"
+      - name: Update default banned rights
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          ACCOUNT_ID: ${{ github.event.inputs.account_id }}
+          CHAT_ID: ${{ github.event.inputs.chat_id }}
+          ALLOW: ${{ github.event.inputs.allow }}
+        run: |
+          python3 - <<'PY'
+          import asyncio, json, os
+          from pymongo import MongoClient
+          from telethon import TelegramClient
+          from telethon.sessions import StringSession
+          from telethon.tl.functions.channels import GetFullChannelRequest
+          from telethon.tl.functions.messages import EditChatDefaultBannedRightsRequest
+          from telethon.tl.types import ChatBannedRights
+
+          RIGHTS = [
+              "view_messages", "send_messages", "send_media", "send_stickers", "send_gifs",
+              "send_games", "send_inline", "embed_links", "send_polls", "change_info",
+              "invite_users", "pin_messages", "manage_topics", "send_photos", "send_videos",
+              "send_roundvideos", "send_audios", "send_voices", "send_docs", "send_plain",
+              "edit_rank", "send_reactions",
+          ]
+
+          cl = MongoClient(os.environ["MONGO_URI"], serverSelectionTimeoutMS=20000)
+          db = cl.get_default_database()
+          if db is None:
+              db = cl["telegram_automation"]
+          a = db["accounts_pool"].find_one({"account_id": os.environ["ACCOUNT_ID"]})
+          if not a or not a.get("session_string"):
+              raise SystemExit("account/session not found: " + os.environ["ACCOUNT_ID"])
+
+          allow = {x.strip() for x in (os.environ.get("ALLOW") or "").split(",") if x.strip()}
+          if "ALL" in allow:
+              allow = set(RIGHTS)
+          for r in allow:
+              if r not in RIGHTS:
+                  raise SystemExit("unknown right: " + r)
+
+          tid = int(os.environ["CHAT_ID"])
+
+          async def main():
+              client = TelegramClient(StringSession(a["session_string"]), int(os.environ["API_ID"]),
+                                      os.environ["API_HASH"], connection_retries=2, retry_delay=2,
+                                      auto_reconnect=False)
+              await client.connect()
+              try:
+                  if not await client.is_user_authorized():
+                      raise SystemExit("unauthorized session")
+                  ent = await client.get_entity(tid)
+                  full = await client(GetFullChannelRequest(ent))
+                  cur = getattr(ent, "default_banned_rights", None)
+                  cur_dict = cur.to_dict() if cur else {}
+                  before = {r: bool(cur_dict.get(r)) for r in RIGHTS}
+                  # keep current restrictions; only change requested rights to False (allowed)
+                  new_vals = {}
+                  for r in RIGHTS:
+                      new_vals[r] = False if r in allow else bool(cur_dict.get(r))
+                  banned = ChatBannedRights(until_date=None, **new_vals)
+                  res = await client(EditChatDefaultBannedRightsRequest(ent, banned_rights=banned))
+                  await asyncio.sleep(2)
+                  ent2 = await client.get_entity(tid)
+                  cur2 = getattr(ent2, "default_banned_rights", None)
+                  cur2_dict = cur2.to_dict() if cur2 else {}
+                  after = {r: bool(cur2_dict.get(r)) for r in RIGHTS if cur2_dict.get(r)}
+                  print("FIX_PERMS=" + json.dumps({
+                      "acc": os.environ["ACCOUNT_ID"],
+                      "title": str(getattr(ent2, "title", ""))[:60],
+                      "allowed_now": sorted(allow),
+                      "still_banned_before": sorted([r for r, v in before.items() if v]),
+                      "still_banned_after": sorted(after.keys()),
+                  }, ensure_ascii=True))
+                  print("FIX_RESULT=" + ("PASS" if not any(r in after for r in allow) else "FAIL"))
+              finally:
+                  try:
+                      await client.disconnect()
+                  except Exception:
+                      pass
+
+          asyncio.run(main())
+          PY
