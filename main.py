@@ -136,7 +136,7 @@ SECTIONS = {
     },
     "general": {
         "label": "General Exam",
-        "target": "-1005681917446",
+        "target": "-1005639528588",
         "config_id": "general_config",
         "queue": "general_scraped_queue",
         "blacklist": "general_blacklist",
