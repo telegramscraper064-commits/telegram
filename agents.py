@@ -41,7 +41,7 @@ SECTION_SCHEDULE = {"anchor": SECTION_ANCHOR, "pre_anchor": "general", "override
 BOT_FORCE = {"section": "", "until": 0.0}
 SECTIONS = {
     "agri": {"label": "Agri", "target": "", "config_id": "config", "blacklist": "master_blacklist", "queue": "scraped_queue"},
-    "general": {"label": "General", "target": "-1005639528588", "config_id": "general_config",
+    "general": {"label": "General", "target": "-1005681917446", "config_id": "general_config",
                 "blacklist": "general_blacklist", "queue": "general_scraped_queue"},
 }
 
