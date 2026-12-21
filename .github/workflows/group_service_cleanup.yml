@@ -1,0 +1,294 @@
+name: Group service cleanup + invite audit (manual)
+# Diagnostics / one-off cleanup for target groups using an admin/owner account from accounts_pool.
+# Modes:
+#   scan    : list recent service messages (action class/text) and permission info, deletes nothing
+#   clean   : delete recent service messages matching filter (join|all) and verify deletion
+#   invites : inspect exported invite links + admin log (does NOT export new links)
+#   fixlink : ensure general_config.invite_link is valid; only exports a fresh link if saved one is invalid
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'scan | clean | invites | fixlink'
+        required: true
+        default: 'scan'
+      account_id:
+        description: 'Admin/owner account_id in accounts_pool'
+        required: true
+        default: '8787291649'
+      chat_id:
+        description: 'Numeric supergroup id or @username'
+        required: true
+        default: '-1005681917446'
+      limit:
+        description: 'Recent messages to inspect (scan/clean)'
+        required: false
+        default: '80'
+      filter:
+        description: 'clean filter: join (join/invite/leave/revoke) or all (every service message)'
+        required: false
+        default: 'join'
+      config_id:
+        description: 'system_config _id for invite_link (fixlink/invites)'
+        required: false
+        default: 'general_config'
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - run: pip install -q telethon "pymongo[srv]"
+      - name: Group service cleanup / invite audit
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          ACCOUNT_ID: ${{ github.event.inputs.account_id || '8787291649' }}
+          CHAT_ID: ${{ github.event.inputs.chat_id || '-1005681917446' }}
+          MODE: ${{ github.event.inputs.mode || 'scan' }}
+          LIMIT: ${{ github.event.inputs.limit || '80' }}
+          FILTER: ${{ github.event.inputs.filter || 'join' }}
+          CONFIG_ID: ${{ github.event.inputs.config_id || 'general_config' }}
+        run: |
+          python3 - <<'PY'
+          import asyncio, json, os, re
+          from datetime import datetime, timezone
+          from pymongo import MongoClient
+          from telethon import TelegramClient
+          from telethon.sessions import StringSession
+          from telethon.tl.functions.channels import GetParticipantRequest, GetFullChannelRequest
+          from telethon.tl.functions.messages import (
+              CheckChatInviteRequest, ExportChatInviteRequest,
+              GetExportedChatInvitesRequest,
+          )
+          from telethon.tl.functions.channels import GetAdminLogRequest
+          from telethon.tl.types import ChannelAdminLogEventsFilter, InputUser
+
+          mode = (os.environ.get("MODE") or "scan").strip().lower()
+          limit = max(1, min(500, int(os.environ.get("LIMIT") or "80")))
+          flt = (os.environ.get("FILTER") or "join").strip().lower()
+          chat_raw = (os.environ.get("CHAT_ID") or "-1005681917446").strip()
+          config_id = os.environ.get("CONFIG_ID") or "general_config"
+
+          cl = MongoClient(os.environ["MONGO_URI"], serverSelectionTimeoutMS=20000)
+          db = cl.get_default_database()
+          if db is None:
+              db = cl["telegram_automation"]
+          a = db["accounts_pool"].find_one({"account_id": os.environ["ACCOUNT_ID"]})
+          if not a or not a.get("session_string"):
+              raise SystemExit("account/session not found: " + os.environ["ACCOUNT_ID"])
+
+          JOIN_HINTS = ("chatadduser", "chatjoined", "chatdeleteuser", "invite", "revoke", "participant")
+          TEXT_HINTS = ("joined", "invited", "left the group", "revoked", "added", "removed", "via invite")
+
+          def mask_link(link):
+              link = str(link or "")
+              if not link:
+                  return ""
+              return "..." + link[-4:]
+
+          def inv_hash(link):
+              s = str(link or "").strip()
+              if "joinchat/" in s:
+                  return s.split("joinchat/")[-1].strip("/")
+              if "/+" in s:
+                  return s.split("/+")[-1].strip("/")
+              if s.startswith("+"):
+                  return s[1:].strip("/")
+              return s
+
+          def action_name(m):
+              act = getattr(m, "action", None)
+              if act is not None:
+                  return type(act).__name__
+              if type(m).__name__ == "MessageService":
+                  return "MessageService"
+              return ""
+
+          def msg_text(m):
+              for attr in ("message", "raw_text"):
+                  v = getattr(m, attr, None)
+                  if v:
+                      return str(v).replace("\n", " ")[:180]
+              return ""
+
+          def is_service(m):
+              return bool(action_name(m)) or type(m).__name__ == "MessageService"
+
+          def matches_cleanup(m):
+              if not is_service(m):
+                  return False
+              if flt == "all":
+                  return True
+              name = action_name(m).lower()
+              text = (msg_text(m) + " " + str(getattr(m, "action", "") or "")).lower()
+              return any(k in name for k in JOIN_HINTS) or any(k in text for k in TEXT_HINTS)
+
+          def fmt_dt(d):
+              try:
+                  return d.strftime("%Y-%m-%d %H:%M:%S UTC")
+              except Exception:
+                  return str(d)
+
+          async def resolve_target(client):
+              raw = chat_raw
+              if re.fullmatch(r"-?\d+", raw):
+                  tid = int(raw)
+                  try:
+                      return await client.get_entity(tid)
+                  except Exception as e:
+                      print("RESOLVE_INT_ERR", type(e).__name__, str(e)[:120], flush=True)
+                  try:
+                      async for d in client.iter_dialogs(limit=300):
+                          e = getattr(d, "entity", None)
+                          if e is not None and getattr(e, "id", None) in (tid, abs(tid)):
+                              return e
+                  except Exception as e:
+                      print("RESOLVE_DIALOG_ERR", type(e).__name__, str(e)[:120], flush=True)
+                  return await client.get_entity(tid)
+              return await client.get_entity(raw)
+
+          async def main():
+              client = TelegramClient(StringSession(a["session_string"]), int(os.environ["API_ID"]),
+                                      os.environ["API_HASH"], connection_retries=2, retry_delay=2,
+                                      auto_reconnect=False)
+              await client.connect()
+              try:
+                  if not await client.is_user_authorized():
+                      raise SystemExit("unauthorized session")
+                  me = await client.get_me()
+                  ent = await resolve_target(client)
+                  title = str(getattr(ent, "title", "") or "")[:60]
+                  print("TARGET=" + json.dumps({"acc": os.environ["ACCOUNT_ID"], "me": getattr(me, "id", None),
+                                               "title": title, "chat_id": getattr(ent, "id", None),
+                                               "username": getattr(ent, "username", None)}, ensure_ascii=True), flush=True)
+                  # permission snapshot
+                  try:
+                      part = await client(GetParticipantRequest(ent, "me"))
+                      p = getattr(part, "participant", None)
+                      print("MY_RIGHTS=" + json.dumps({
+                          "cls": type(p).__name__,
+                          "creator": bool(getattr(p, "creator", False)),
+                          "admin": bool(getattr(p, "admin_rights", None)),
+                          "rights": (p.admin_rights.to_dict() if getattr(p, "admin_rights", None) else None),
+                          "ent_creator": bool(getattr(ent, "creator", False)),
+                          "ent_admin_rights": bool(getattr(ent, "admin_rights", None)),
+                      }, ensure_ascii=True, default=str), flush=True)
+                  except Exception as e:
+                      print("MY_RIGHTS_ERR", type(e).__name__, str(e)[:120], flush=True)
+
+                  if mode in ("scan", "clean"):
+                      msgs = await client.get_messages(ent, limit=limit)
+                      classes = {}
+                      hits = []
+                      for m in msgs:
+                          if not is_service(m):
+                              continue
+                          an = action_name(m)
+                          classes[an] = classes.get(an, 0) + 1
+                          matched = matches_cleanup(m)
+                          print("SVC=" + json.dumps({"id": getattr(m, "id", None), "date": fmt_dt(getattr(m, "date", None)),
+                                                    "action": an, "match": matched, "text": msg_text(m)[:100],
+                                                    "from": getattr(m, "from_id", None)}, ensure_ascii=True, default=str), flush=True)
+                          if matched:
+                              hits.append(m)
+                      print("SCAN_SUMMARY=" + json.dumps({"fetched": len(msgs), "service": sum(classes.values()),
+                                                         "classes": classes, "matched": len(hits), "filter": flt}, ensure_ascii=True), flush=True)
+                      if mode == "clean":
+                          ids = [m.id for m in hits if getattr(m, "id", None)]
+                          deleted = 0
+                          errors = []
+                          for i in range(0, len(ids), 50):
+                              chunk = ids[i:i + 50]
+                              try:
+                                  await client.delete_messages(ent, chunk)
+                                  deleted += len(chunk)
+                              except Exception as e:
+                                  errors.append(f"{type(e).__name__}: {str(e)[:120]}")
+                              await asyncio.sleep(1.2)
+                          # verify whether ids are gone (get_messages(ids=...) returns MessageEmpty/None)
+                          still = []
+                          try:
+                              check = await client.get_messages(ent, ids=ids[:100]) if ids else []
+                              still = [getattr(x, "id", None) for x in check if x is not None and getattr(x, "id", None)]
+                          except Exception as e:
+                              errors.append("verify:" + type(e).__name__)
+                          print("CLEAN_RESULT=" + json.dumps({"requested": len(ids), "sent": deleted,
+                                                             "still_present": len(still), "errors": errors,
+                                                             "ids": ids[:30]}, ensure_ascii=True), flush=True)
+                  elif mode in ("invites", "fixlink"):
+                      cfg = db["system_config"].find_one({"_id": config_id}) or {}
+                      cur_link = str(cfg.get("invite_link") or cfg.get("target_invite") or "").strip()
+                      cur_hash = inv_hash(cur_link)
+                      valid = None
+                      if cur_hash:
+                          try:
+                              info = await client(CheckChatInviteRequest(cur_hash))
+                              valid = type(info).__name__
+                          except Exception as e:
+                              valid = "ERR:" + type(e).__name__
+                      print("SAVED_INVITE=" + json.dumps({"config_id": config_id, "present": bool(cur_link),
+                                                         "suffix": mask_link(cur_link), "check": valid}, ensure_ascii=True), flush=True)
+                      # inspect exported links (no export yet)
+                      try:
+                          me_in = await client.get_input_entity("me")
+                          res = await client(GetExportedChatInvitesRequest(peer=ent, admin_id=me_in, limit=100))
+                          invs = getattr(res, "invites", None) or []
+                          print("EXPORTED_INVITES_COUNT=" + str(len(invs)), flush=True)
+                          for inv in invs:
+                              d = {"cls": type(inv).__name__, "revoked": bool(getattr(inv, "revoked", False)),
+                                   "permanent": bool(getattr(inv, "permanent", False)),
+                                   "usage": getattr(inv, "usage", None), "usage_limit": getattr(inv, "usage_limit", None),
+                                   "request_needed": bool(getattr(inv, "request_needed", False)),
+                                   "title": getattr(inv, "title", None),
+                                   "date": fmt_dt(getattr(inv, "date", None)),
+                                   "expire_date": fmt_dt(getattr(inv, "expire_date", None)) if getattr(inv, "expire_date", None) else None,
+                                   "admin_id": getattr(inv, "admin_id", None),
+                                   "suffix": mask_link(getattr(inv, "link", "")),
+                                   "matches_saved": inv_hash(getattr(inv, "link", "")) == cur_hash}
+                              print("INV=" + json.dumps(d, ensure_ascii=True, default=str), flush=True)
+                      except Exception as e:
+                          print("EXPORTED_INVITES_ERR", type(e).__name__, str(e)[:160], flush=True)
+                      # admin log: invite events (who revoked/exported when)
+                      try:
+                          flt_ev = ChannelAdminLogEventsFilter(invites=True)
+                          log = await client(GetAdminLogRequest(channel=ent, q="", max_id=0, min_id=0, limit=60, events_filter=flt_ev))
+                          evs = getattr(log, "events", None) or []
+                          print("ADMIN_LOG_INVITE_EVENTS=" + str(len(evs)), flush=True)
+                          for ev in evs[:40]:
+                              act = getattr(ev, "action", None)
+                              d = {"id": getattr(ev, "id", None), "date": fmt_dt(getattr(ev, "date", None)),
+                                   "user_id": getattr(ev, "user_id", None),
+                                   "action": type(act).__name__ if act is not None else "",
+                                   "link_suffix": mask_link(getattr(act, "link", "")),
+                                   "raw": str(act)[:180]}
+                              print("ADMIN_LOG=" + json.dumps(d, ensure_ascii=True, default=str), flush=True)
+                      except Exception as e:
+                          print("ADMIN_LOG_ERR", type(e).__name__, str(e)[:160], flush=True)
+                      # fixlink: only if saved link missing/invalid -> export fresh and save
+                      if mode == "fixlink" and (not cur_hash or (valid or "").startswith("ERR:") or valid == "None"):
+                          try:
+                              inv = await client(ExportChatInviteRequest(ent, title="engine-fallback"))
+                              link = getattr(inv, "link", "") or ""
+                              if not link:
+                                  raise RuntimeError("export returned no link")
+                              db["system_config"].update_one({"_id": config_id}, {"$set": {"invite_link": link, "invite_link_fixed_at": datetime.now(timezone.utc)}})
+                              print("FIXLINK_RESULT=" + json.dumps({"saved": True, "suffix": mask_link(link)}, ensure_ascii=True), flush=True)
+                          except Exception as e:
+                              print("FIXLINK_RESULT=" + json.dumps({"saved": False, "error": f"{type(e).__name__}: {str(e)[:140]}"}, ensure_ascii=True), flush=True)
+                      else:
+                          print("FIXLINK_RESULT=" + json.dumps({"saved": False, "reason": "link already valid" if cur_hash and not (valid or "").startswith("ERR:") else "not requested"}, ensure_ascii=True), flush=True)
+                  else:
+                      print("UNKNOWN_MODE", mode, flush=True)
+              finally:
+                  try:
+                      await client.disconnect()
+                  except Exception:
+                      pass
+
+          asyncio.run(main())
+          PY
