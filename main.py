@@ -90,7 +90,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.17.3-targetfix"
+VERSION = "5.18.0-cleanup"
 
 
 # ==========================================================
@@ -467,6 +467,14 @@ class Config:
     LOCK_TTL_SECONDS = 3 * 60
     LOCK_HEARTBEAT_SECONDS = 60
     PROCESSING_STALE_SECONDS = 30 * 60
+
+    # ---- v5.18 service-message cleanup (join / invite / leave / revoke clutter) ----
+    # Admin/owner account from accounts_pool deletes target groups' service messages on a short poll.
+    # Default account = owner (8787291649, creator/admin with delete_messages on general group).
+    SERVICE_CLEANUP_ENABLED = os.getenv("SERVICE_CLEANUP_ENABLED", "true").lower() in ("1", "true", "yes")
+    SERVICE_CLEANUP_ACCOUNTS = tuple(x.strip() for x in os.getenv("SERVICE_CLEANUP_ACCOUNT", "8787291649").split(",") if x.strip())
+    SERVICE_CLEANUP_INTERVAL = max(20, int(os.getenv("SERVICE_CLEANUP_INTERVAL", "45")))
+    SERVICE_CLEANUP_LOOKBACK = max(10, min(500, int(os.getenv("SERVICE_CLEANUP_LOOKBACK", "80"))))
 
     @classmethod
     def validate(cls):
@@ -1391,6 +1399,214 @@ async def join_target(client: TelegramClient):
     except UserAlreadyParticipantError:
         pass
     return ent
+
+
+# ==========================================================
+# v5.18 SERVICE-MESSAGE CLEANUP
+#   Group chat me "X invited Y" / "joined" / "left" / "revoked invite link" service
+#   messages clutter karte hain. Admin/owner session se recent history scan karke
+#   sirf service messages delete hote hain (normal chat messages untouched).
+# ==========================================================
+_SERVICE_ACTION_HINTS = ("chatadduser", "chatjoined", "chatdeleteuser", "invite", "revoke", "participant")
+_SERVICE_TEXT_HINTS = ("joined", "invited", "left the group", "revoked", "added to the group",
+                       "was removed", "via invite link")
+
+
+def _message_action_name(msg) -> str:
+    action = getattr(msg, "action", None)
+    if action is not None:
+        return type(action).__name__
+    return "MessageService" if type(msg).__name__ == "MessageService" else ""
+
+
+def _is_cleanup_service_message(msg) -> bool:
+    name = _message_action_name(msg)
+    if not name:
+        return False
+    low = name.lower()
+    if any(k in low for k in _SERVICE_ACTION_HINTS):
+        return True
+    # Future Telegram layer fallback: rendered service text still indicates join/invite clutter.
+    text = " ".join(str(x or "") for x in (
+        getattr(msg, "message", None), getattr(msg, "raw_text", None), getattr(msg, "action", None)
+    )).lower()
+    return any(k in text for k in _SERVICE_TEXT_HINTS)
+
+
+async def _resolve_cleanup_entity(client: TelegramClient, target: str):
+    target = (target or "").strip()
+    if not target:
+        return None
+    inv = _invite_hash(target)
+    if inv:
+        info = await client(CheckChatInviteRequest(inv))
+        chat = getattr(info, "chat", None)
+        return await client.get_entity(chat if chat is not None else info)
+    if re.fullmatch(r"-?\d+", target):
+        try:
+            return await client.get_entity(int(target))
+        except Exception:
+            return await _resolve_numeric_channel(client, int(target))
+    return await client.get_entity(target)
+
+
+async def _cleanup_can_manage(client: TelegramClient, ent) -> bool:
+    if getattr(ent, "creator", False):
+        return True
+    try:
+        part = await client(GetParticipantRequest(ent, "me"))
+        p = getattr(part, "participant", None)
+        if p is None:
+            return False
+        if type(p).__name__ == "ChannelParticipantCreator":
+            return True
+        rights = getattr(p, "admin_rights", None)
+        if rights is not None:
+            return bool(getattr(rights, "delete_messages", False)) or type(p).__name__ == "ChannelParticipantCreator"
+        return False
+    except Exception:
+        return bool(getattr(ent, "admin_rights", None))
+
+
+def _cleanup_targets() -> list[tuple[str, str]]:
+    out, seen = [], set()
+    for key in ("general", "agri"):
+        target = (SECTIONS[key].get("target") or Config.TARGET_GROUP or "").strip()
+        if target and target not in seen:
+            seen.add(target)
+            out.append((key, target))
+    return out
+
+
+async def service_cleanup_tick(dry_run: bool = False) -> dict:
+    """One cleanup pass: claim configured admin account, scan recent messages for both sections'
+    target groups, delete join/invite/leave/revoke service messages. Safe with manual loop control."""
+    cfg = await db.system_config.find_one({"_id": "service_cleanup"}) or {}
+    enabled = cfg.get("enabled")
+    if enabled is None:
+        enabled = Config.SERVICE_CLEANUP_ENABLED
+    if not enabled and not dry_run:
+        return {"enabled": False, "deleted": 0}
+    if float(cfg.get("skip_until") or 0) > now_ts() and not dry_run:
+        return {"enabled": True, "deleted": 0, "skipped": "cooldown"}
+    accounts = cfg.get("accounts") or list(Config.SERVICE_CLEANUP_ACCOUNTS) or ["8787291649"]
+    if isinstance(accounts, str):
+        accounts = [accounts]
+    accounts = [str(x).strip() for x in accounts if str(x).strip()]
+    doc = None
+    for aid in accounts:
+        doc = await db.accounts_pool.find_one_and_update(
+            {"account_id": aid, "session_string": {"$nin": [None, ""]},
+             "state": {"$ne": STATE_DEAD}, **_lock_free()},
+            {"$set": {"locked_by": Config.INSTANCE_ID, "locked_at": now_ts()}},
+            return_document=ReturnDocument.AFTER)
+        if doc:
+            break
+    if not doc:
+        return {"enabled": True, "deleted": 0, "skipped": "no_account_available"}
+    aid = doc["account_id"]
+    lookback = max(10, min(500, int(cfg.get("lookback") or Config.SERVICE_CLEANUP_LOOKBACK)))
+    targets = cfg.get("targets") or _cleanup_targets()
+    if isinstance(targets, dict):
+        targets = list(targets.items())
+    client = make_client(doc["session_string"], aid)
+    results, total = {}, 0
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            await mark_session_dead(aid, "unauthorized at service cleanup")
+            return {"enabled": True, "account": aid, "deleted": 0, "error": "unauthorized"}
+        for item in targets:
+            section_key, target, entry = "?", "", {}
+            try:
+                if isinstance(item, dict):
+                    section_key, target = str(item.get("section", "?")), str(item.get("target", ""))
+                elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                    section_key, target = str(item[0]), str(item[1])
+                else:
+                    target = str(item)
+                ent = await _resolve_cleanup_entity(client, target)
+                if ent is None:
+                    results[section_key] = {"target": target, "error": "unresolved", "deleted": 0, "found": 0}
+                    continue
+                if not await _cleanup_can_manage(client, ent):
+                    results[section_key] = {"target": target, "skipped": "no_admin_rights", "deleted": 0, "found": 0}
+                    continue
+                msgs = await client.get_messages(ent, limit=lookback)
+                hits = [m for m in msgs if _is_cleanup_service_message(m)]
+                ids = [m.id for m in hits if getattr(m, "id", None)]
+                entry = {"target": target, "found": len(ids), "deleted": 0,
+                         "actions": sorted({_message_action_name(m) for m in hits})}
+                if ids and not dry_run:
+                    deleted = 0
+                    for i in range(0, len(ids), 50):
+                        chunk = ids[i:i + 50]
+                        try:
+                            await client.delete_messages(ent, chunk)
+                            deleted += len(chunk)
+                        except Exception as e:
+                            entry["delete_error"] = f"{type(e).__name__}: {str(e)[:120]}"
+                            break
+                        if i + 50 < len(ids):
+                            await asyncio.sleep(1.0)
+                    entry["deleted"] = deleted
+                    total += deleted
+                entry["dry_run"] = dry_run
+                results[section_key] = entry
+            except FloodWaitError as e:
+                results[section_key] = {"target": target, "error": f"flood_wait_{e.seconds}", "deleted": 0, "found": 0}
+                await db.system_config.update_one(
+                    {"_id": "service_cleanup"},
+                    {"$set": {"skip_until": now_ts() + max(60, min(e.seconds, 3600))}}, upsert=True)
+                break
+            except Exception as e:
+                results[section_key] = {"target": target, "error": f"{type(e).__name__}: {str(e)[:120]}",
+                                        "deleted": 0, "found": 0}
+                logger.info(f"🧹 cleanup {section_key} ({target}): {type(e).__name__}: {str(e)[:120]}")
+        await db.system_config.update_one(
+            {"_id": "service_cleanup"},
+            {"$set": {"last_run_at": now_ts(), "last_deleted": total, "last_result": results,
+                      "last_account": aid, "updated_at": now_ts()},
+             "$inc": {"deleted_total": total}},
+            upsert=True)
+        await heartbeat("cleanup", deleted=total, account=aid)
+        if total:
+            await log_event("service_cleanup", aid, deleted=total,
+                            detail={k: {"found": v.get("found"), "deleted": v.get("deleted")} for k, v in results.items()})
+            deleted_map = ", ".join("{}:{}".format(k, v.get("deleted", 0)) for k, v in results.items())
+            logger.info(f"🧹 service cleanup: deleted {total} service message(s) via {aid} ({deleted_map})")
+        return {"enabled": True, "account": aid, "deleted": total, "results": results}
+    except DEAD_SESSION_ERRORS as e:
+        await mark_session_dead(aid, type(e).__name__)
+        return {"enabled": True, "account": aid, "deleted": 0, "error": type(e).__name__}
+    except Exception as e:
+        logger.info(f"🧹 cleanup tick: {type(e).__name__}: {str(e)[:140]}")
+        await db.system_config.update_one(
+            {"_id": "service_cleanup"},
+            {"$set": {"last_error": f"{type(e).__name__}: {str(e)[:140]}", "last_error_at": now_ts()}}, upsert=True)
+        return {"enabled": True, "account": aid, "deleted": 0, "error": type(e).__name__}
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        await release_account(aid)
+
+
+async def service_cleanup_loop():
+    logger.info(f"🧹 service-message cleanup loop started (every ~{Config.SERVICE_CLEANUP_INTERVAL}s)")
+    await asyncio.sleep(45)
+    while is_engine_running:
+        try:
+            await service_cleanup_tick()
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.info(f"🧹 cleanup loop: {type(e).__name__}: {str(e)[:140]}")
+        try:
+            await asyncio.sleep(max(20, Config.SERVICE_CLEANUP_INTERVAL) + random.randint(0, 10))
+        except asyncio.CancelledError:
+            break
 
 
 # ==========================================================
@@ -3316,8 +3532,46 @@ if admin_client:
                 await db.accounts_pool.update_one({"account_id": acc_id}, {"$set": upd})
                 await log_event("role", acc_id, note=parts[2])
                 await event.reply(f"✅ `{acc_id}` → role *{parts[2]}* ({a.get('state')})")
+        elif c == "cleanup":
+            sub = parts[1] if len(parts) > 1 else "status"
+            if sub in ("on", "off"):
+                await db.system_config.update_one({"_id": "service_cleanup"}, {"$set": {"enabled": sub == "on"}}, upsert=True)
+                await event.reply(f"🧹 service cleanup {'ON' if sub == 'on' else 'OFF'}")
+            elif sub in ("now", "run"):
+                res = await service_cleanup_tick()
+                lines = [f"🧹 cleanup: deleted {res.get('deleted', 0)} via `{res.get('account', '?')}`"]
+                for k, v in (res.get("results") or {}).items():
+                    extra = ""
+                    if v.get("skipped"):
+                        extra += f", skipped {v['skipped']}"
+                    if v.get("error"):
+                        extra += f", error {v['error']}"
+                    lines.append(f"• `{k}`: found {v.get('found', 0)}, deleted {v.get('deleted', 0)}{extra}")
+                if res.get("error"):
+                    lines.append(f"❌ {res['error']}")
+                if res.get("skipped"):
+                    lines.append(f"⏭ {res['skipped']}")
+                await event.reply("\n".join(lines))
+            else:
+                cfg = await db.system_config.find_one({"_id": "service_cleanup"}) or {}
+                en = cfg.get("enabled")
+                en = Config.SERVICE_CLEANUP_ENABLED if en is None else bool(en)
+                accs = cfg.get("accounts") or list(Config.SERVICE_CLEANUP_ACCOUNTS) or ["8787291649"]
+                out = [f"🧹 *Service cleanup*: {'ON' if en else 'OFF'} | every ~{Config.SERVICE_CLEANUP_INTERVAL}s | lookback {cfg.get('lookback') or Config.SERVICE_CLEANUP_LOOKBACK}",
+                       f"accounts: {', '.join(map(str, accs))}",
+                       f"last run: {ist(cfg.get('last_run_at')) if cfg.get('last_run_at') else 'never'} | last deleted: {cfg.get('last_deleted', 0)} | total: {cfg.get('deleted_total', 0)}"]
+                if cfg.get("last_result"):
+                    out.append("last: " + ", ".join(
+                        f"{k}:{v.get('deleted', 0)}/{v.get('found', 0)}" +
+                        (f" ({v.get('error') or v.get('skipped')})" if v.get("error") or v.get("skipped") else "")
+                        for k, v in cfg["last_result"].items()))
+                if cfg.get("last_error"):
+                    out.append(f"last error: {cfg['last_error']}")
+                out.append("`cleanup on|off|now`")
+                await event.reply("\n".join(out))
         elif c in ("help", "start"):
             await event.reply("`status` or `/status` · `spamcheck` `events [n]` `pause [agri|general]` `resume [agri|general]` `breaker [agri|general] reset`\n"
+                              "`cleanup [on|off|now]`  (join/invite/leave service messages auto-delete)"
                               "`revive <id>` `tier <id> <1-4>` `cap [agri|general] <n>` `pace [agri|general] safe|fast` `complain <id>` `delete <id>` `unlock`\n"
                               "`harvest [agri|general]` `harvest [agri|general] now` `channel [agri|general] add|remove|enable|reset|bad|ok <name>`\n"
                               "`blocked [agri|general]` `block [agri|general] <uid>` `unblock [agri|general] <uid>`  (DO-NOT-TOUCH list)\n"
@@ -3406,6 +3660,7 @@ async def delayed_engine_start():
             background_tasks.append(asyncio.create_task(messenger_engine()))   # v5.13 DM track
             background_tasks.append(asyncio.create_task(warmup_engine()))      # v5.14 warm-up track
             background_tasks.append(asyncio.create_task(health_loop()))
+            background_tasks.append(asyncio.create_task(service_cleanup_loop()))  # v5.18 service-message cleanup
         background_tasks.append(asyncio.create_task(self_ping_loop()))
         await notify_admin(f"🚀 `{Config.INSTANCE_ID}` up — {VERSION} (role={Config.INSTANCE_ROLE}, cap {Config.GLOBAL_MAX_ADDS_PER_DAY}/day)")
     except asyncio.CancelledError:

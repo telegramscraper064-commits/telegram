@@ -234,13 +234,18 @@ jobs:
                       print("SAVED_INVITE=" + json.dumps({"config_id": config_id, "present": bool(cur_link),
                                                          "suffix": mask_link(cur_link), "check": valid}, ensure_ascii=True), flush=True)
                       # inspect exported links (no export yet)
+                      active_link = ""
                       try:
                           me_in = await client.get_input_entity("me")
                           res = await client(GetExportedChatInvitesRequest(peer=ent, admin_id=me_in, limit=100))
                           invs = getattr(res, "invites", None) or []
                           print("EXPORTED_INVITES_COUNT=" + str(len(invs)), flush=True)
                           for inv in invs:
-                              d = {"cls": type(inv).__name__, "revoked": bool(getattr(inv, "revoked", False)),
+                              link_i = getattr(inv, "link", "") or ""
+                              revoked_i = bool(getattr(inv, "revoked", False))
+                              if link_i and not revoked_i and not active_link:
+                                  active_link = link_i
+                              d = {"cls": type(inv).__name__, "revoked": revoked_i,
                                    "permanent": bool(getattr(inv, "permanent", False)),
                                    "usage": getattr(inv, "usage", None), "usage_limit": getattr(inv, "usage_limit", None),
                                    "request_needed": bool(getattr(inv, "request_needed", False)),
@@ -248,8 +253,8 @@ jobs:
                                    "date": fmt_dt(getattr(inv, "date", None)),
                                    "expire_date": fmt_dt(getattr(inv, "expire_date", None)) if getattr(inv, "expire_date", None) else None,
                                    "admin_id": getattr(inv, "admin_id", None),
-                                   "suffix": mask_link(getattr(inv, "link", "")),
-                                   "matches_saved": inv_hash(getattr(inv, "link", "")) == cur_hash}
+                                   "suffix": mask_link(link_i),
+                                   "matches_saved": inv_hash(link_i) == cur_hash}
                               print("INV=" + json.dumps(d, ensure_ascii=True, default=str), flush=True)
                       except Exception as e:
                           print("EXPORTED_INVITES_ERR", type(e).__name__, str(e)[:160], flush=True)
@@ -269,19 +274,25 @@ jobs:
                               print("ADMIN_LOG=" + json.dumps(d, ensure_ascii=True, default=str), flush=True)
                       except Exception as e:
                           print("ADMIN_LOG_ERR", type(e).__name__, str(e)[:160], flush=True)
-                      # fixlink: only if saved link missing/invalid -> export fresh and save
-                      if mode == "fixlink" and (not cur_hash or (valid or "").startswith("ERR:") or valid == "None"):
+                      # fixlink: only if saved link missing/invalid -> reuse an existing active exported link,
+                      # else export a fresh one and save it. Reusing avoids creating/revoking extra links.
+                      invalid_saved = (not cur_hash) or (valid or "").startswith("ERR:")
+                      if mode == "fixlink" and invalid_saved:
                           try:
-                              inv = await client(ExportChatInviteRequest(ent, title="engine-fallback"))
-                              link = getattr(inv, "link", "") or ""
-                              if not link:
-                                  raise RuntimeError("export returned no link")
-                              db["system_config"].update_one({"_id": config_id}, {"$set": {"invite_link": link, "invite_link_fixed_at": datetime.now(timezone.utc)}})
-                              print("FIXLINK_RESULT=" + json.dumps({"saved": True, "suffix": mask_link(link)}, ensure_ascii=True), flush=True)
+                              if active_link:
+                                  db["system_config"].update_one({"_id": config_id}, {"$set": {"invite_link": active_link, "invite_link_fixed_at": datetime.now(timezone.utc)}})
+                                  print("FIXLINK_RESULT=" + json.dumps({"saved": True, "source": "existing_active", "suffix": mask_link(active_link)}, ensure_ascii=True), flush=True)
+                              else:
+                                  inv = await client(ExportChatInviteRequest(ent, title="engine-fallback"))
+                                  link = getattr(inv, "link", "") or ""
+                                  if not link:
+                                      raise RuntimeError("export returned no link")
+                                  db["system_config"].update_one({"_id": config_id}, {"$set": {"invite_link": link, "invite_link_fixed_at": datetime.now(timezone.utc)}})
+                                  print("FIXLINK_RESULT=" + json.dumps({"saved": True, "source": "fresh_export", "suffix": mask_link(link)}, ensure_ascii=True), flush=True)
                           except Exception as e:
                               print("FIXLINK_RESULT=" + json.dumps({"saved": False, "error": f"{type(e).__name__}: {str(e)[:140]}"}, ensure_ascii=True), flush=True)
-                      else:
-                          print("FIXLINK_RESULT=" + json.dumps({"saved": False, "reason": "link already valid" if cur_hash and not (valid or "").startswith("ERR:") else "not requested"}, ensure_ascii=True), flush=True)
+                      elif mode == "fixlink":
+                          print("FIXLINK_RESULT=" + json.dumps({"saved": False, "reason": "link already valid", "suffix": mask_link(cur_link)}, ensure_ascii=True), flush=True)
                   else:
                       print("UNKNOWN_MODE", mode, flush=True)
               finally:

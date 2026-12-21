@@ -58,7 +58,12 @@ schedule anchor YYYY-MM-DD
 schedule date YYYY-MM-DD agri|general
 schedule force agri|general|off [epoch]
 schedule reset
+cleanup
+cleanup on|off
+cleanup now
 ```
+
+Service-message cleanup (`v5.18`): the engine's cleanup loop uses an admin/owner account (`SERVICE_CLEANUP_ACCOUNT`, default `8787291649`) to delete recent join/invite/leave/revoke service messages from the scheduled target groups, without touching normal chat messages. Control it with `cleanup`, `cleanup off`, `cleanup on`, or run one pass immediately with `cleanup now`. State lives in `system_config._id = "service_cleanup"`; interval/lookback/accounts can be overridden there. Manual GitHub workflow `Group service cleanup + invite audit` (`.github/workflows/group_service_cleanup.yml`) can scan recent service actions, run a one-off clean (`filter=join|all`), inspect exported invite links/admin log (`mode=invites`), or repair a revoked `invite_link` in config (`mode=fixlink`, reuses a valid existing link before exporting a new one).
 
 `schedule` (admin-only) sets the whole add-day schedule without a redeploy. `anchor` resets date overrides; `date` pins a single day; `force` temporarily overrides the schedule (optionally until an epoch); `reset` restores the default. State lives in `system_config._id = "section_schedule"`. Priority: Render env force (`FORCE_ADD_SECTION`) > bot `schedule force` > date schedule.
 
