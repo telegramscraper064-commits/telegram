@@ -2,6 +2,12 @@
 Telegram Automation Engine — v5.15 "Two-Section"
 ================================================
 v5.16: `agri` (existing, locked) + `general` (-1005681917446, isolated collections).
+v5.19: Control panel (bot buttons):
+  - mode manual: only ON section runs (`on/off agri|general`, `pause/resume` aliases).
+  - mode schedule: alternate-day auto (anchor = agri, then alternate), pause flags auto-synced.
+  - `panel` command sends inline buttons: Agri ON/OFF, General ON/OFF, Alternate ON/OFF, Status.
+  - `schedule auto on|off` · `auto on|off` toggle alternate-day mode.
+Default: manual mode, agri ON, general PAUSED until turned ON via bot.
 Add-day schedule Telegram admin bot se set hota hai (`schedule` command): default 18-19 Dec 2026 = general,
 20 Dec = agri, 21 Dec = general, phir alternate. DB source: system_config._id="section_schedule".
 
@@ -63,7 +69,7 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import ReturnDocument, ASCENDING, DESCENDING
 from pymongo.errors import BulkWriteError
 
-from telethon import TelegramClient, events
+from telethon import TelegramClient, events, Button
 from telethon.sessions import StringSession
 from telethon.utils import get_peer_id as _telethon_peer_id
 from telethon.tl.types import (InputPeerUser, InputUser, User, UserStatusOnline, UserStatusRecently, UserStatusLastWeek,
@@ -90,7 +96,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.18.0-cleanup"
+VERSION = "5.19.0-control-panel"
 
 
 # ==========================================================
@@ -102,7 +108,10 @@ VERSION = "5.18.0-cleanup"
 #   Both harvesters can keep queues warm; add/inject only runs for the active calendar day.
 # ==========================================================
 SECTION_ANCHOR = date(2026, 12, 20)   # agri day; any earlier date defaults to general
-SECTION_SCHEDULE = {"anchor": SECTION_ANCHOR, "pre_anchor": "general", "overrides": {}}
+# mode = "manual": only manual_active section runs (ON/OFF via bot/buttons, no auto day switch).
+# mode = "schedule": alternate-day auto schedule (anchor day = agri, then alternate), pauses auto-synced.
+SECTION_SCHEDULE = {"anchor": SECTION_ANCHOR, "pre_anchor": "general", "overrides": {},
+                    "mode": "manual", "manual_active": "agri"}
 BOT_FORCE = {"section": "", "until": 0.0}   # admin `schedule force` overrides env/date until cleared/expired
 GENERAL_SOURCES = [
     "UnderStandUPSC", "UnderStandUPSC2026", "upsc_prelims_mcq_pyq_quiz", "Test_Series_For_UPSC",
@@ -210,6 +219,9 @@ def current_add_section(now: datetime | None = None) -> str:
             force = bf if (not until or ts <= until) else ""
     if force in SECTIONS:
         return force
+    if (SECTION_SCHEDULE.get("mode") or "manual") == "manual":
+        manual = (SECTION_SCHEDULE.get("manual_active") or "").strip().lower()
+        return manual if manual in SECTIONS else "agri"
     return scheduled_add_section(at.date())
 
 
@@ -233,6 +245,8 @@ async def load_section_schedule():
         "anchor": _as_date(doc.get("anchor") or SECTION_ANCHOR),
         "pre_anchor": (doc.get("pre_anchor") or "general").lower(),
         "overrides": overrides,
+        "mode": (doc.get("mode") or "manual").lower() if (doc.get("mode") or "manual").lower() in ("manual", "schedule") else "manual",
+        "manual_active": (doc.get("manual_active") or "agri").lower() if (doc.get("manual_active") or "agri").lower() in SECTIONS else "agri",
     }
     BOT_FORCE["section"] = (doc.get("forced_section") or "").lower()
     try:
@@ -241,6 +255,7 @@ async def load_section_schedule():
         BOT_FORCE["until"] = 0
     logger.info(f"📆 section schedule loaded: anchor={SECTION_SCHEDULE['anchor']} "
                 f"pre={SECTION_SCHEDULE['pre_anchor']} overrides={len(overrides)} "
+                f"mode={SECTION_SCHEDULE['mode']} manual_active={SECTION_SCHEDULE['manual_active'] or '-'} "
                 f"bot_force={BOT_FORCE['section'] or 'off'}")
 
 
@@ -251,7 +266,11 @@ def _today_ist() -> str:
 async def sync_section_pauses_for_today(reason: str = ""):
     """Schedule activation: today's add-section unpaused, off-day section paused.
     Runs on startup, IST-day rollover, force expiry/change, and bot schedule changes that
-    switch today's active section. Manual pause/resume on the same day is preserved."""
+    switch today's active section. Manual pause/resume on the same day is preserved.
+    Skipped in manual mode: ON/OFF is controlled only by bot/buttons until auto is enabled."""
+    if (SECTION_SCHEDULE.get("mode") or "manual") != "schedule":
+        logger.info(f"📆 schedule pause sync skipped ({reason}): manual mode active={SECTION_SCHEDULE.get('manual_active') or '-'}")
+        return
     key = current_add_section()
     off = "general" if key == "agri" else "agri"
     await db.system_config.update_one({"_id": SECTIONS[key]["config_id"]}, {"$set": {"is_paused": False}}, upsert=True)
@@ -270,6 +289,9 @@ async def schedule_pause_watch():
     """Checks once a minute: new IST day or bot force expiry/change → re-sync section pause flags."""
     while is_engine_running:
         try:
+            if (SECTION_SCHEDULE.get("mode") or "manual") != "schedule":
+                await asyncio.sleep(60)
+                continue
             key = current_add_section()
             doc = await db.system_config.find_one(
                 {"_id": "section_schedule"}, {"auto_pause_day": 1, "auto_pause_active": 1}) or {}
@@ -3076,7 +3098,12 @@ async def _is_admin(event) -> bool:
     if not Config.ADMIN_USERNAME:
         return False
     admin = Config.ADMIN_USERNAME.lstrip("@").lower()
-    s = event.sender or await event.get_sender()
+    s = getattr(event, "sender", None)
+    if s is None and hasattr(event, "get_sender"):
+        try:
+            s = await event.get_sender()
+        except Exception:
+            s = None
     if s is None:
         return False
     if admin.isdigit() and str(s.id) == admin:
@@ -3183,37 +3210,150 @@ def _admin_section_context(parts: list[str]) -> str:
     return key
 
 
+async def _section_paused_map() -> dict[str, bool]:
+    out = {}
+    for k, s in SECTIONS.items():
+        cfg = await db.system_config.find_one({"_id": s["config_id"]}, {"is_paused": 1}) or {}
+        out[k] = bool(cfg.get("is_paused"))
+    return out
+
+
+async def _set_section_on(key: str, by: str = ""):
+    """Manual ON: only <key> runs; other section paused; auto alternate-day switch stays OFF."""
+    if key not in SECTIONS:
+        return
+    other = "general" if key == "agri" else "agri"
+    SECTION_SCHEDULE["mode"] = "manual"
+    SECTION_SCHEDULE["manual_active"] = key
+    await db.system_config.update_one({"_id": SECTIONS[key]["config_id"]}, {"$set": {"is_paused": False}}, upsert=True)
+    await db.system_config.update_one({"_id": SECTIONS[other]["config_id"]}, {"$set": {"is_paused": True}}, upsert=True)
+    await _save_schedule(by=by)
+    set_active_section(key)
+    apply_section_runtime(key)
+    await log_event("section_control", by or "system", data={"on": key, "off": other, "mode": "manual"})
+    logger.info(f"🎛 manual ON: {key} (unpaused), {other} paused")
+
+
+async def _set_section_off(key: str, by: str = ""):
+    """Manual OFF: pause <key>; if it was the running manual section, pause both until one is turned ON."""
+    if key not in SECTIONS:
+        return
+    other = "general" if key == "agri" else "agri"
+    if (SECTION_SCHEDULE.get("mode") or "manual") != "manual":
+        paused = await _section_paused_map()
+        SECTION_SCHEDULE["mode"] = "manual"
+        if not paused.get(other):
+            SECTION_SCHEDULE["manual_active"] = other
+        elif not paused.get(key):
+            SECTION_SCHEDULE["manual_active"] = key
+        else:
+            SECTION_SCHEDULE["manual_active"] = ""
+    await db.system_config.update_one({"_id": SECTIONS[key]["config_id"]}, {"$set": {"is_paused": True}}, upsert=True)
+    if SECTION_SCHEDULE.get("manual_active") == key:
+        SECTION_SCHEDULE["manual_active"] = ""
+        await db.system_config.update_one({"_id": SECTIONS[other]["config_id"]}, {"$set": {"is_paused": True}}, upsert=True)
+    await _save_schedule(by=by)
+    await log_event("section_control", by or "system", data={"off": key, "mode": "manual", "manual_active": SECTION_SCHEDULE.get("manual_active") or ""})
+    logger.info(f"🎛 manual OFF: {key} (manual_active={SECTION_SCHEDULE.get('manual_active') or 'none'})")
+
+
+async def _set_auto(on: bool, by: str = ""):
+    """Alternate-day auto switch ON/OFF. OFF freezes current running section as manual."""
+    if on:
+        SECTION_SCHEDULE["mode"] = "schedule"
+        SECTION_SCHEDULE["manual_active"] = ""
+        await _save_schedule(by=by)
+        await sync_section_pauses_for_today(f"bot_auto_on:{by or 'admin'}")
+        set_active_section(current_add_section())
+        apply_section_runtime(active_key())
+        await log_event("section_control", by or "system", data={"auto": True, "mode": "schedule"})
+        logger.info("🎛 alternate-day auto schedule ON")
+    else:
+        paused = await _section_paused_map()
+        sched_key = current_add_section()
+        other = "general" if sched_key == "agri" else "agri"
+        SECTION_SCHEDULE["mode"] = "manual"
+        if not paused.get(sched_key):
+            SECTION_SCHEDULE["manual_active"] = sched_key
+        elif not paused.get(other):
+            SECTION_SCHEDULE["manual_active"] = other
+        else:
+            SECTION_SCHEDULE["manual_active"] = ""
+        await _save_schedule(by=by)
+        await log_event("section_control", by or "system", data={"auto": False, "mode": "manual", "manual_active": SECTION_SCHEDULE["manual_active"]})
+        logger.info(f"🎛 alternate-day auto schedule OFF (manual_active={SECTION_SCHEDULE['manual_active'] or 'none'})")
+
+
+def _panel_buttons():
+    return [
+        [Button.inline("🟢 Agri ON", "panel:on:agri"), Button.inline("🔴 Agri OFF", "panel:off:agri")],
+        [Button.inline("🟢 General ON", "panel:on:general"), Button.inline("🔴 General OFF", "panel:off:general")],
+        [Button.inline("🔁 Alternate ON", "panel:auto:on"), Button.inline("⏸ Alternate OFF", "panel:auto:off")],
+        [Button.inline("📊 Status", "panel:status"), Button.inline("🔄 Refresh", "panel:refresh")],
+    ]
+
+
+async def _panel_text() -> str:
+    paused = await _section_paused_map()
+    mode = SECTION_SCHEDULE.get("mode") or "manual"
+    mode_txt = "🔁 ALTERNATE-DAY AUTO" if mode == "schedule" else "🎛 MANUAL"
+    today = datetime.now(Config.IST).date()
+    sched_today = scheduled_add_section(today)
+    lines = [
+        f"🎛 **Section Control Panel** — {VERSION}",
+        f"Mode: {mode_txt} | manual active: `{SECTION_SCHEDULE.get('manual_active') or '-'}`",
+        f"Today schedule: `{sched_today}` | running add-section: `{current_add_section()}`",
+    ]
+    for key in ("agri", "general"):
+        s = SECTIONS[key]
+        cfg = await db.system_config.find_one({"_id": s["config_id"]}) or {}
+        paused_k = bool(cfg.get("is_paused"))
+        pending = await db.col(s["queue"]).count_documents({"status": "pending"})
+        adds = await db.col(s["blacklist"]).count_documents({"added_at": {"$gt": ist_day_start_ts()}})
+        lines.append(f"{'⏸' if paused_k else '▶️'} *{s['label']}* (`{key}`): {'PAUSED' if paused_k else 'RUNNING'} | target `{s['target'] or Config.TARGET_GROUP}` | adds today {adds}/{s['daily_cap'] or Config.GLOBAL_MAX_ADDS_PER_DAY} | pending {pending}")
+    lines += ["", "Buttons dabao — ON/OFF turant apply hoga. ON karte hi doosra section OFF (ek time ek hi active).",
+              "`on agri|general` `off agri|general` `auto on|off` `panel`"]
+    return "\n".join(lines)
+
+
 def _schedule_text() -> str:
     today = datetime.now(Config.IST).date()
     ov = SECTION_SCHEDULE.get("overrides") or {}
     force = BOT_FORCE.get("section") or "off"
     force_line = f"bot force = `{force}`" + (f" till {ist(BOT_FORCE['until'])}" if BOT_FORCE.get("until") else "")
+    mode = SECTION_SCHEDULE.get("mode") or "manual"
+    mode_line = "🔁 alternate-day AUTO ON (pause flags auto-sync)" if mode == "schedule" else f"🎛 MANUAL (auto alternate OFF) | manual active = `{SECTION_SCHEDULE.get('manual_active') or '-'}`"
     return "\n".join([
         "📆 **Add schedule** (Telegram-bot settable)",
+        f"mode: {mode_line}",
         f"anchor `{SECTION_SCHEDULE['anchor']}` = agri, phir alternate",
         f"pre-anchor (anchor se pehle) = `{SECTION_SCHEDULE['pre_anchor']}`",
         force_line,
         "overrides: " + (", ".join(f"{k}={v}" for k, v in sorted(ov.items())) or "none"),
         "",
-        "`schedule` · `schedule anchor YYYY-MM-DD` · `schedule date YYYY-MM-DD agri|general` · "
+        "`schedule` · `schedule auto on|off` · `schedule anchor YYYY-MM-DD` · `schedule date YYYY-MM-DD agri|general` · "
         "`schedule force agri|general|off [epoch]` · `schedule reset`",
+        "`on agri|general` · `off agri|general` · `panel` (buttons)",
         "",
         "next: " + " · ".join(f"{d} {scheduled_add_section(d)}"
                              for d in (today, today + timedelta(days=1), today + timedelta(days=2), today + timedelta(days=3))),
     ])
 
 
-async def _save_schedule(event):
+async def _save_schedule(event=None, by: str = ""):
+    who = by or str(getattr(event, "sender_id", "") or "system")
     doc = {
         "anchor": SECTION_SCHEDULE["anchor"].isoformat(),
         "pre_anchor": SECTION_SCHEDULE["pre_anchor"],
         "overrides": {d.isoformat(): v for d, v in (SECTION_SCHEDULE.get("overrides") or {}).items()},
         "forced_section": BOT_FORCE.get("section") or "",
         "forced_until": float(BOT_FORCE.get("until") or 0),
-        "updated_at": now_ts(), "updated_by": str(event.sender_id),
+        "mode": SECTION_SCHEDULE.get("mode") or "manual",
+        "manual_active": SECTION_SCHEDULE.get("manual_active") or "",
+        "updated_at": now_ts(), "updated_by": who,
     }
     await db.system_config.update_one({"_id": "section_schedule"}, {"$set": doc}, upsert=True)
-    await log_event("schedule", str(event.sender_id), data=doc)
+    await log_event("schedule", who, data=doc)
 
 
 async def _handle_schedule(parts: list[str], event):
@@ -3221,12 +3361,20 @@ async def _handle_schedule(parts: list[str], event):
     set_active_section(current_add_section())
     apply_section_runtime(active_key())
     before_active = current_add_section()
-    usage = ("Usage: `schedule` | `schedule anchor YYYY-MM-DD` | "
+    usage = ("Usage: `schedule` | `schedule auto on|off` | `schedule anchor YYYY-MM-DD` | "
              "`schedule date YYYY-MM-DD agri|general` | `schedule force agri|general|off [epoch]` | `schedule reset`")
     sub = (parts[1] if len(parts) > 1 else "show").lower()
     try:
         if sub in ("show", "info"):
             pass
+        elif sub == "auto" and len(parts) >= 3 and parts[2] in ("on", "off"):
+            await _set_auto(parts[2] == "on", str(getattr(event, "sender_id", "") or ""))
+            await event.reply(_schedule_text(), buttons=_panel_buttons())
+            return
+        elif sub == "mode" and len(parts) >= 3 and parts[2] in ("manual", "auto", "schedule"):
+            await _set_auto(parts[2] != "manual", str(getattr(event, "sender_id", "") or ""))
+            await event.reply(_schedule_text(), buttons=_panel_buttons())
+            return
         elif sub == "anchor" and len(parts) >= 3:
             SECTION_SCHEDULE["anchor"] = datetime.strptime(parts[2], "%Y-%m-%d").date()
             SECTION_SCHEDULE["overrides"] = {}
@@ -3282,12 +3430,19 @@ if admin_client:
         if not parts:
             return
         c = parts[0]
+        if c in ("panel", "menu", "buttons"):
+            await event.reply(await _panel_text(), buttons=_panel_buttons())
+            return
+        if c == "auto" and len(parts) >= 2 and parts[1] in ("on", "off"):
+            await _set_auto(parts[1] == "on", str(getattr(event, "sender_id", "") or ""))
+            await event.reply(await _panel_text(), buttons=_panel_buttons())
+            return
         if c == "schedule":
             await _handle_schedule(parts, event)
             return
         # Section commands: optional 2nd token `agri|general`; default aaj ka add-day.
         # Account-only commands (dm/warmup/revive/role/...) section-independent hain.
-        section_cmds = {"pause", "resume", "breaker", "cap", "pace", "harvest", "channel",
+        section_cmds = {"pause", "resume", "on", "off", "breaker", "cap", "pace", "harvest", "channel",
                         "blocked", "blocklist", "block", "unblock", "mix", "quality"}
         section_key = _admin_section_context(parts) if c in section_cmds else "agri"
         if c not in section_cmds:
@@ -3295,13 +3450,19 @@ if admin_client:
             apply_section_runtime("agri")
         cid = active_section()["config_id"]
         if c == "status":
-            await event.reply(await build_status())
+            await event.reply(await build_status(), buttons=_panel_buttons())
+        elif c == "on":
+            await _set_section_on(section_key, str(getattr(event, "sender_id", "") or ""))
+            await event.reply(f"▶️ `{section_key}` ON (manual mode — doosra section paused)\n\n" + await _panel_text(), buttons=_panel_buttons())
+        elif c == "off":
+            await _set_section_off(section_key, str(getattr(event, "sender_id", "") or ""))
+            await event.reply(f"⏸ `{section_key}` OFF\n\n" + await _panel_text(), buttons=_panel_buttons())
         elif c == "pause":
-            await db.system_config.update_one({"_id": cid}, {"$set": {"is_paused": True}})
-            await event.reply(f"⏸ `{section_key}` paused")
+            await _set_section_off(section_key, str(getattr(event, "sender_id", "") or ""))
+            await event.reply(f"⏸ `{section_key}` paused\n\n" + await _panel_text(), buttons=_panel_buttons())
         elif c == "resume":
-            await db.system_config.update_one({"_id": cid}, {"$set": {"is_paused": False}})
-            await event.reply(f"▶️ `{section_key}` resumed")
+            await _set_section_on(section_key, str(getattr(event, "sender_id", "") or ""))
+            await event.reply(f"▶️ `{section_key}` resumed (ON, manual mode)\n\n" + await _panel_text(), buttons=_panel_buttons())
         elif c == "spamcheck":
             await event.reply("🩺 SpamBot sweep on all accounts (3-6 min)…")
             await db.accounts_pool.update_many({}, {"$unset": {"spambot_checked_at": ""}})
@@ -3570,7 +3731,9 @@ if admin_client:
                 out.append("`cleanup on|off|now`")
                 await event.reply("\n".join(out))
         elif c in ("help", "start"):
-            await event.reply("`status` or `/status` · `spamcheck` `events [n]` `pause [agri|general]` `resume [agri|general]` `breaker [agri|general] reset`\n"
+            await event.reply(await _panel_text(), buttons=_panel_buttons())
+            await event.reply("`panel` (buttons) · `on [agri|general]` `off [agri|general]` `auto on|off` `schedule auto on|off`\n"
+                              "`status` or `/status` · `spamcheck` `events [n]` `pause [agri|general]` `resume [agri|general]` `breaker [agri|general] reset`\n"
                               "`cleanup [on|off|now]`  (join/invite/leave service messages auto-delete)"
                               "`revive <id>` `tier <id> <1-4>` `cap [agri|general] <n>` `pace [agri|general] safe|fast` `complain <id>` `delete <id>` `unlock`\n"
                               "`harvest [agri|general]` `harvest [agri|general] now` `channel [agri|general] add|remove|enable|reset|bad|ok <name>`\n"
@@ -3579,6 +3742,47 @@ if admin_client:
                               "`mix [agri|general]` `mix [agri|general] 50,25,25` `mix [agri|general] quota <n|off>`  (target mix)\n"
                               "`dm` `dm pause|resume|preview|events` `dm tier <id> <n>` `dm link <id> <url>` `role <id> add|dm`  (v5.13 DM track)\n"
                               "`warmup` `warmup <id> <partner> [days]` `warmup stop <id>`  (v5.14 naye account ka warm-up)")
+
+
+    @admin_client.on(events.CallbackQuery())
+    async def admin_callback(event):
+        """Inline button handler for the section control panel (admin-only)."""
+        try:
+            if not await _is_admin(event):
+                await event.answer("Not authorized", alert=True)
+                return
+            raw = getattr(event, "data", b"") or b""
+            data = raw.decode("utf-8", "ignore") if isinstance(raw, (bytes, bytearray)) else str(raw)
+            if not data.startswith("panel:"):
+                await event.answer()
+                return
+            parts = data.split(":")
+            by = str(getattr(event, "sender_id", "") or "")
+            note = "Done"
+            if len(parts) >= 3 and parts[1] in ("on", "off") and parts[2] in SECTIONS:
+                if parts[1] == "on":
+                    await _set_section_on(parts[2], by)
+                    note = f"{parts[2]} ON"
+                else:
+                    await _set_section_off(parts[2], by)
+                    note = f"{parts[2]} OFF"
+            elif len(parts) >= 3 and parts[1] == "auto" and parts[2] in ("on", "off"):
+                await _set_auto(parts[2] == "on", by)
+                note = f"Alternate schedule {'ON' if parts[2] == 'on' else 'OFF'}"
+            elif len(parts) >= 2 and parts[1] == "status":
+                await event.answer("Status bheja")
+                await admin_client.send_message(event.chat_id, await build_status())
+                return
+            elif len(parts) >= 2 and parts[1] == "refresh":
+                note = "Refreshed"
+            await event.answer(note)
+            await event.edit(await _panel_text(), buttons=_panel_buttons())
+        except Exception as e:
+            logger.warning(f"admin callback: {type(e).__name__}: {e}")
+            try:
+                await event.answer("Error", alert=True)
+            except Exception:
+                pass
 
 
 # ==========================================================
@@ -3647,7 +3851,7 @@ async def delayed_engine_start():
             g["mix"] = tuple(int(x) for x in cfg_gen["active_mix"])
         if cfg_gen.get("active_quota") is not None:
             g["active_quota"] = int(cfg_gen["active_quota"])
-        logger.info(f"⚙️ agri pace={Config.PACE} cap={Config.GLOBAL_MAX_ADDS_PER_DAY} | general cap={g['daily_cap']} mix={g['mix']} target={g['target']}")
+        logger.info(f"⚙️ agri pace={Config.PACE} cap={Config.GLOBAL_MAX_ADDS_PER_DAY} | general cap={g['daily_cap']} mix={g['mix']} target={g['target']} | mode={SECTION_SCHEDULE.get('mode')} manual_active={SECTION_SCHEDULE.get('manual_active') or '-'}")
         await migrate_legacy_statuses()
         try:
             await dedupe_identities()

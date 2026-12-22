@@ -37,8 +37,12 @@ The existing Render/GitHub Actions setup stays the same. Start command is unchan
 
 ```text
 status
+panel
+on [agri|general]
+off [agri|general]
 pause [agri|general]
 resume [agri|general]
+auto on|off
 breaker [agri|general] reset
 cap [agri|general] <n>
 pace [agri|general] safe|fast
@@ -54,6 +58,7 @@ mix [agri|general]
 mix [agri|general] 20,50,30
 mix [agri|general] quota <n|off>
 schedule
+schedule auto on|off
 schedule anchor YYYY-MM-DD
 schedule date YYYY-MM-DD agri|general
 schedule force agri|general|off [epoch]
@@ -66,6 +71,8 @@ cleanup now
 Service-message cleanup (`v5.18`): the engine's cleanup loop uses an admin/owner account (`SERVICE_CLEANUP_ACCOUNT`, default `8787291649`) to delete recent join/invite/leave/revoke service messages from the scheduled target groups, without touching normal chat messages. Control it with `cleanup`, `cleanup off`, `cleanup on`, or run one pass immediately with `cleanup now`. State lives in `system_config._id = "service_cleanup"`; interval/lookback/accounts can be overridden there. Manual GitHub workflow `Group service cleanup + invite audit` (`.github/workflows/group_service_cleanup.yml`) can scan recent service actions, run a one-off clean (`filter=join|all`), inspect exported invite links/admin log (`mode=invites`), or repair a revoked `invite_link` in config (`mode=fixlink`, reuses a valid existing link before exporting a new one).
 
 `schedule` (admin-only) sets the whole add-day schedule without a redeploy. `anchor` resets date overrides; `date` pins a single day; `force` temporarily overrides the schedule (optionally until an epoch); `reset` restores the default. State lives in `system_config._id = "section_schedule"`. Priority: Render env force (`FORCE_ADD_SECTION`) > bot `schedule force` > date schedule.
+
+Control panel (`v5.19`): `panel` (also `menu` / `buttons`, and `help`/`start`) sends inline buttons — **Agri ON/OFF**, **General ON/OFF**, **Alternate ON/OFF**, **Status**, **Refresh**. `section_schedule.mode = "manual"` means only the manually turned-ON section runs and automatic day switching is off; turning one section ON pauses the other. `mode = "schedule"` (buttons **Alternate ON** or `auto on` / `schedule auto on`) restores the alternate-day auto schedule and daily auto-pause sync. Default state after v5.19: manual mode, **agri ON, general PAUSED** until turned ON from the bot.
 
 Account-level commands (`revive`, `tier`, `role`, `dm`, `warmup`, `spamcheck`, `events`) remain shared across both sections.
 
