@@ -96,7 +96,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.19.0-control-panel"
+VERSION = "5.19.1"
 
 
 # ==========================================================
@@ -3454,7 +3454,7 @@ if admin_client:
             apply_section_runtime("agri")
         cid = active_section()["config_id"]
         if c == "status":
-            await event.reply(await build_status(), buttons=_panel_buttons())
+            await event.reply(await build_status())
         elif c == "on":
             await _set_section_on(section_key, str(getattr(event, "sender_id", "") or ""))
             await event.reply(f"▶️ `{section_key}` ON (manual mode — doosra section paused)\n\n" + await _panel_text(), buttons=_panel_buttons())
