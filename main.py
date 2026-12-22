@@ -3290,6 +3290,7 @@ def _panel_buttons():
         [Button.inline("🟢 General ON", "panel:on:general"), Button.inline("🔴 General OFF", "panel:off:general")],
         [Button.inline("🔁 Alternate ON", "panel:auto:on"), Button.inline("⏸ Alternate OFF", "panel:auto:off")],
         [Button.inline("📊 Status", "panel:status"), Button.inline("🔄 Refresh", "panel:refresh")],
+        [Button.inline("⏹ Stop Both", "panel:stopall"), Button.inline("🔌 Reset Breaker", "panel:breaker")],
     ]
 
 
@@ -3308,9 +3309,12 @@ async def _panel_text() -> str:
         s = SECTIONS[key]
         cfg = await db.system_config.find_one({"_id": s["config_id"]}) or {}
         paused_k = bool(cfg.get("is_paused"))
+        brk = float(cfg.get("breaker_until") or 0) > now_ts()
         pending = await db.col(s["queue"]).count_documents({"status": "pending"})
         adds = await db.col(s["blacklist"]).count_documents({"added_at": {"$gt": ist_day_start_ts()}})
-        lines.append(f"{'⏸' if paused_k else '▶️'} *{s['label']}* (`{key}`): {'PAUSED' if paused_k else 'RUNNING'} | target `{s['target'] or Config.TARGET_GROUP}` | adds today {adds}/{s['daily_cap'] or Config.GLOBAL_MAX_ADDS_PER_DAY} | pending {pending}")
+        lines.append(f"{'⏸' if paused_k else '▶️'} *{s['label']}* (`{key}`): {'PAUSED' if paused_k else 'RUNNING'}"
+                     f"{' | 🔌 breaker till ' + ist(cfg.get('breaker_until')) if brk else ''}"
+                     f" | target `{s['target'] or Config.TARGET_GROUP}` | adds today {adds}/{s['daily_cap'] or Config.GLOBAL_MAX_ADDS_PER_DAY} | pending {pending}")
     lines += ["", "Buttons dabao — ON/OFF turant apply hoga. ON karte hi doosra section OFF (ek time ek hi active).",
               "`on agri|general` `off agri|general` `auto on|off` `panel`"]
     return "\n".join(lines)
@@ -3773,6 +3777,19 @@ if admin_client:
                 await event.answer("Status bheja")
                 await admin_client.send_message(event.chat_id, await build_status())
                 return
+            elif len(parts) >= 2 and parts[1] == "stopall":
+                for k, s in SECTIONS.items():
+                    await db.system_config.update_one({"_id": s["config_id"]}, {"$set": {"is_paused": True}}, upsert=True)
+                SECTION_SCHEDULE["mode"] = "manual"
+                SECTION_SCHEDULE["manual_active"] = ""
+                await _save_schedule(by=by)
+                await log_event("section_control", by or "system", data={"off": "all", "mode": "manual"})
+                note = "Both sections OFF"
+            elif len(parts) >= 2 and parts[1] == "breaker":
+                for k, s in SECTIONS.items():
+                    await db.system_config.update_one({"_id": s["config_id"]}, {"$set": {"breaker_until": 0, "flood_events": []}}, upsert=True)
+                await log_event("breaker_reset", by or "system", data={"sections": list(SECTIONS), "source": "panel"})
+                note = "Breaker reset (both)"
             elif len(parts) >= 2 and parts[1] == "refresh":
                 note = "Refreshed"
             await event.answer(note)
