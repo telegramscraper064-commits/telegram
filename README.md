@@ -74,7 +74,7 @@ Service-message cleanup (`v5.18`): the engine's cleanup loop uses an admin/owner
 
 Control panel (`v5.19`): `panel` (also `menu` / `buttons`, and `help`/`start`) sends inline buttons — **Agri ON/OFF**, **General ON/OFF**, **Alternate ON/OFF**, **Status**, **Refresh**. `section_schedule.mode = "manual"` means only the manually turned-ON section runs and automatic day switching is off; turning one section ON pauses the other. `mode = "schedule"` (buttons **Alternate ON** or `auto on` / `schedule auto on`) restores the alternate-day auto schedule and daily auto-pause sync. Default state after v5.19: manual mode, **agri ON, general PAUSED** until turned ON from the bot.
 
-Account-level commands (`revive`, `tier`, `role`, `dm`, `warmup`, `spamcheck`, `events`) remain shared across both sections.
+Account-level commands (`revive`, `tier`, `role`, `dm`, `warmup`, `spamcheck`, `events`) remain shared across both sections. `role <id> harvest` makes an account harvest-only: injector never picks it for adds (`roles` excludes `dm` and `harvest`), and the harvester claims `harvest`-role accounts first. `role <id> add|dm` changes it back. Status shows `🌾 harvest-only (no adds)` for these accounts.
 
 ## Monitoring
 

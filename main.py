@@ -10,6 +10,7 @@ v5.19: Control panel (bot buttons):
 Default: manual mode, agri ON, general PAUSED until turned ON via bot.
 Add-day schedule Telegram admin bot se set hota hai (`schedule` command): default 18-19 Dec 2026 = general,
 20 Dec = agri, 21 Dec = general, phir alternate. DB source: system_config._id="section_schedule".
+v5.20: Harvest-only role (`roles: ["harvest"]`): account injector/add flow se hamesha excluded, harvester me sabse pehle use hota hai.
 
 Har account ek CHHOTA STATE MACHINE hai jo SpamBot se apna asli haal padhta hai
 aur us hisaab se khud ko dheema/tez/idle karta hai. Koi "dead" label nahi —
@@ -96,7 +97,7 @@ from telethon.errors import (
 logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
                     format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("engine")
-VERSION = "5.19.1"
+VERSION = "5.20.0"
 
 
 # ==========================================================
@@ -2255,7 +2256,8 @@ async def harvester_engine():
             capped = {"$or": [{"rest_until": {"$gt": now}}, {"last_used": {"$gt": now - Config.SAME_ACCOUNT_MIN_GAP}},
                               {"$expr": {"$gte": ["$daily_adds", {"$switch": {"branches": [{"case": {"$eq": ["$tier", t]}, "then": d} for t, d in Config.TIER_DAILY.items()], "default": 2}}]}}]}
             nd = {"roles": {"$ne": "dm"}}   # v5.13: DM accounts harvest bhi nahi karte (poora alag footprint)
-            account = await claim_account({"state": {"$in": [STATE_FLAGGED, STATE_LIMITED]}, **nd}, "last_harvest_time") \
+            account = await claim_account({"roles": "harvest", "state": {"$ne": STATE_DEAD}}, "last_harvest_time") \
+                or await claim_account({"state": {"$in": [STATE_FLAGGED, STATE_LIMITED]}, **nd}, "last_harvest_time") \
                 or await claim_account({"state": STATE_RESTING, "rest_until": {"$gt": now}, **nd}, "last_harvest_time") \
                 or await claim_account({"state": {"$in": [STATE_ACTIVE, STATE_PROBATION]}, **capped, **nd}, "last_harvest_time")
             if not account:
@@ -2323,7 +2325,7 @@ async def pick_injector_account():
     """Add-capable, apni daily tier limit ke andar, 45 min se use nahi hua. Sabse purana pehle."""
     now = now_ts()
     q = {"state": {"$in": [STATE_ACTIVE, STATE_PROBATION]},
-         "roles": {"$ne": "dm"},                                   # v5.13: DM-track accounts kabhi add nahi karte
+         "roles": {"$nin": ["dm", "harvest"]},              # v5.20: harvest-only accounts kabhi add nahi karte
          "last_used": {"$not": {"$gt": now - Config.SAME_ACCOUNT_MIN_GAP}},
          "$expr": {"$lt": [{"$ifNull": ["$daily_adds", 0]},
                            {"$switch": {"branches": [{"case": {"$eq": ["$tier", t]}, "then": d} for t, d in Config.TIER_DAILY.items()],
@@ -3145,7 +3147,7 @@ async def build_status() -> str:
                   "state": 1, "duplicate": 1, "duplicate_of": 1, "tier": 1, "locked_by": 1,
                   "advocate": 1, "roles": 1, "dm_tier": 1, "dm_daily": 1, "dm_joined": 1,
                   "strikes": 1, "limited_until": 1, "rest_until": 1, "flagged_recheck_at": 1,
-                  "probation_until": 1, "daily_adds": 1}
+                  "probation_until": 1, "daily_adds": 1, "last_harvest_time": 1}
     accounts = [a async for a in db.accounts_pool.find({}, projection).sort("account_id", 1)]
     counts = {}
     name_by_id = {}
@@ -3181,6 +3183,10 @@ async def build_status() -> str:
         lock = f" 🔒" if a.get("locked_by") else ""
         adv = a.get("advocate") or {}
         advs = f" | 🧑‍⚖️{adv.get('attempts', 0)}" if adv.get("attempts") else ""
+        if "harvest" in (a.get("roles") or []):
+            lh = a.get("last_harvest_time") or 0
+            lines.append(f"{STATE_ICON.get(st, '•')} `{label}` {st}{extra} | 🌾 harvest-only (no adds) | last harvest {ist(lh) if lh else '-'}{lock}")
+            continue
         if "dm" in (a.get("roles") or []):
             lines.append(f"{STATE_ICON.get(st, '•')} `{label}` {st}{extra} | ✉️ dmT{a.get('dm_tier', 1)} {a.get('dm_daily', 0)}/{dm_cap(a)} → joined {a.get('dm_joined', 0)} | strikes {a.get('strikes', 0)}{lock}")
             continue
@@ -3685,7 +3691,7 @@ if admin_client:
                     await event.reply(f"🌱 `{acc_id}` warm-up {days} din, partner `{pid}`")
             else:
                 await event.reply("`warmup` `warmup <id> <partner_id> [days]` `warmup stop <id>`")
-        elif c == "role" and len(parts) == 3 and parts[2] in ("add", "dm"):
+        elif c == "role" and len(parts) == 3 and parts[2] in ("add", "dm", "harvest"):
             acc_id = parts[1]
             a = await db.accounts_pool.find_one({"account_id": acc_id}, {"roles": 1, "state": 1})
             if not a:
@@ -3694,6 +3700,8 @@ if admin_client:
                 upd = {"roles": [parts[2]], "last_used": now_ts(), "dm_last_used": now_ts()}   # 40 min cool-off dono track me
                 if parts[2] == "dm":
                     upd.update({"dm_tier": 1, "dm_daily": 0, "dm_clean_since": 0})
+                elif parts[2] == "harvest":
+                    upd.update({"last_harvest_time": 0})
                 await db.accounts_pool.update_one({"account_id": acc_id}, {"$set": upd})
                 await log_event("role", acc_id, note=parts[2])
                 await event.reply(f"✅ `{acc_id}` → role *{parts[2]}* ({a.get('state')})")
@@ -3744,7 +3752,7 @@ if admin_client:
                               "`blocked [agri|general]` `block [agri|general] <uid>` `unblock [agri|general] <uid>`  (DO-NOT-TOUCH list)\n"
                               "`quality [agri|general]` `quality [agri|general] min <0-100>`  (target scoring)\n"
                               "`mix [agri|general]` `mix [agri|general] 50,25,25` `mix [agri|general] quota <n|off>`  (target mix)\n"
-                              "`dm` `dm pause|resume|preview|events` `dm tier <id> <n>` `dm link <id> <url>` `role <id> add|dm`  (v5.13 DM track)\n"
+                              "`dm` `dm pause|resume|preview|events` `dm tier <id> <n>` `dm link <id> <url>` `role <id> add|dm|harvest`  (harvest = sirf harvest, add nahi)\n"
                               "`warmup` `warmup <id> <partner> [days]` `warmup stop <id>`  (v5.14 naye account ka warm-up)")
 
 
